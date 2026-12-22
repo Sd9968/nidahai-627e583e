@@ -166,6 +166,51 @@ def sms_body(patient_name, scheduled_at, doctor_name, booking_ref=None) -> str:
     return text(name, doctor)
 
 
+AR_DAYS = ("الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد")
+AR_MONTHS = (
+    "يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
+    "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر",
+)
+AR_SMS_LIMIT = 201  # three texts: Arabic letters fit only 67 to a text
+
+
+def sms_body_ar(patient_name, scheduled_at, doctor_name, booking_ref=None) -> str:
+    """The same booking in Arabic, sent right after the English one. Kept shorter because
+    Arabic letters cost more than twice as much."""
+    when = ""
+    if scheduled_at:
+        dt, zone = datetime.fromisoformat(scheduled_at), ZoneInfo(CLINIC_TZ)
+        dt = dt.astimezone(zone) if dt.tzinfo else dt.replace(tzinfo=zone)
+        half = "صباحًا" if dt.hour < 12 else "مساءً"
+        when = f"{AR_DAYS[dt.weekday()]} {dt.day} {AR_MONTHS[dt.month - 1]}، {dt.strftime('%-I:%M')} {half}"
+    link, contact = os.getenv("CLINIC_MAP_URL"), os.getenv("CLINIC_CONTACT", "")
+    contact = contact.replace(" ", "")
+
+    def text(name, doctor):
+        return "\n".join(
+            p
+            for p in (
+                "تم تأكيد موعدك في عيادة نداه",
+                f"الاسم: {name}" if name else "",
+                when,
+                doctor,
+                f"رقم الحجز: {booking_ref}" if booking_ref else "",
+                link or "",
+                f"هاتف: {contact}" if contact else "",
+                "أحضر الهوية وبطاقة التأمين",
+            )
+            if p
+        )
+
+    # Emoji count double, and nobody's name needs one.
+    name = "".join(c for c in " ".join((patient_name or "").split()) if ord(c) < 0x10000)
+    doctor = (doctor_name or "")[:30].strip()
+    over = len(text(name, doctor)) - AR_SMS_LIMIT
+    if over > 0:
+        name = name[: max(0, len(name) - over)].strip()
+    return text(name, doctor)
+
+
 def _send_sms(to: str, body: str) -> str:
     """Send one text and return who carried it. Blocking.
 
@@ -207,6 +252,7 @@ async def send_booking_confirmation(
     doctor_name: str | None,
     booking_ref: str | None = None,
     patient_ref: str | None = None,
+    doctor_name_ar: str | None = None,
 ) -> bool | None:
     """True when sent, False when it failed, None when confirmations are off."""
     sms = sms_enabled()
@@ -243,6 +289,14 @@ async def send_booking_confirmation(
             body = sms_body(patient_name, scheduled_at, doctor_name, booking_ref)
             carrier = await asyncio.to_thread(_send_sms, phone, body)
             logger.info(f"SMS confirmation sent to ...{phone[-4:]} by {carrier}")
+            try:
+                body = sms_body_ar(
+                    patient_name, scheduled_at, doctor_name_ar or doctor_name, booking_ref
+                )
+                carrier = await asyncio.to_thread(_send_sms, phone, body)
+                logger.info(f"Arabic SMS confirmation sent to ...{phone[-4:]} by {carrier}")
+            except Exception as e:  # the English one is already on its way
+                logger.warning(f"Arabic SMS failed: {e}")
             return True
         msg = await asyncio.to_thread(
             client.messages.create, from_=wa_from, to=f"whatsapp:{phone}", body=body
