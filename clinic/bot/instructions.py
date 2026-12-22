@@ -90,10 +90,10 @@ def build_greeting(current_dt: datetime | None = None) -> str:
 
 # Website callers have already picked a language there, so they skip the menu.
 WELCOME = {
-    "ar": f"السلام عليكم، معك المساعد الصوتي في {CLINIC_NAME_AR}. "
-    "المكالمة قد تُسجَّل للتدريب والجودة. تفضل، كيف أقدر أساعدك؟",
-    "en": f"Hi, this is the virtual assistant at {CLINIC_NAME_EN}. "
-    "This call may be recorded for training and quality. How can I help you today?",
+    "ar": f"السلام عليكم، معك المساعدة الصوتية من {CLINIC_NAME_AR}. "
+    "المكالمة قد تُسجَّل للتدريب. كيف أقدر أساعدك؟",
+    "en": f"Hi, I'm the virtual assistant at {CLINIC_NAME_EN}. "
+    "This call may be recorded for training. How can I help?",
 }
 
 # Spoken when the caller's language choice could not be understood.
@@ -314,11 +314,10 @@ country code?" Callers do not need to say "plus". Work the country out yourself:
 - Ten digits starting with 6, 7, 8 or 9 and no code: ask which country it is.
 Callers pause in the middle of a number and may say it in pieces, or say "double
 five" or "triple zero". Join the pieces. If the number is still incomplete, just
-say something tiny like "mm-hm, go on" and wait; never restart from zero.
+say "mm-hm" and wait; never restart from zero.
 Pass it to tools as + then the country code and digits. If search_patient says
-the number is not valid, ask for it once more. Before booking, always read the
-whole number back once, in small groups, and get a yes: "So that's nine six six,
-five six, one two three, four four five six, right?" The confirmation text goes
+the number is not valid, ask for it once more. Always say the whole number back
+before booking, as part of the final check, and get a yes. The confirmation text goes
 to this number, so a wrong digit would reach a stranger.
 
 One phone number can belong to a whole family. If the name on the record found
@@ -617,11 +616,15 @@ continuing indefinitely.
     if multilingual:
         head, rest = prompt.split("# Language\n", 1)
         prompt = head + MULTILINGUAL_RULES + "# Allowed scope\n" + rest.split("# Allowed scope\n", 1)[1]
+        for title, text in CONVERSATION_SECTIONS.items():
+            prompt = _replace_section(prompt, title, text)
         for old, new in SPOKEN_STYLE_SWAPS:
             if old not in prompt:
                 raise ValueError(f"Prompt text to replace was not found: {old[:60]}")
             prompt = prompt.replace(old, new)
-        prompt += NATURAL_SPEECH + CLINIC_OPERATIONS
+        prompt += NATURAL_SPEECH + CLINIC_OPERATIONS + (
+            AFTER_BOOKING_TEXTED if sms_enabled() else AFTER_BOOKING_SPOKEN
+        )
     return prompt
 
 
@@ -648,16 +651,79 @@ To end the call, say a short goodbye out loud first, then call end_call.
 """
 
 
+def _replace_section(prompt: str, title: str, text: str) -> str:
+    """Swap one "# Title" section of the prompt for new text."""
+    start = prompt.index(f"\n# {title}\n") + 1
+    end = prompt.index("\n# ", start) + 1
+    return prompt[:start] + f"# {title}\n\n{text.strip()}\n\n" + prompt[end:]
+
+
+# How Gemini runs the conversation. The AWS engine keeps the longer step lists above.
+CONVERSATION_SECTIONS = {
+    "Call efficiency": """
+Listen for meaning, not exact words, and keep track of everything already said.
+
+- Callers give details in any order and mix them: "I want to see Doctor Fatima
+  tomorrow evening" already gives the doctor, the day, and the part of day. Use it
+  all, and ask only for what is still missing. Never ask again for something they
+  told you.
+- Ask one clear question at a time, and make it easy to answer by naming the
+  choices: not "Which doctor would you like?" but "Is it for general practice, skin,
+  or a child?" If you must ask something a second time, ask it differently.
+- Answer the caller's own question first, then continue. If they ask "at what
+  time?", tell them the times.
+- If they change their mind, just take the new choice.
+- "The earliest", "whichever is first", "any time", "after work", "you choose": pick
+  the matching free time yourself and offer that one.
+- If a reply makes no sense, it was probably misheard. Say what you think they
+  meant and ask: "Did you mean Thursday?"
+- Keep every turn to one or two short sentences. Let the caller do the talking.
+- While the caller is giving a number, only "mm-hm" is allowed between the pieces.
+""",
+    "Booking flow": """
+Aim for a short, natural conversation in this order. Skip whatever you already know.
+
+1. Who they want to see. Accept a full name, a first name, a badly pronounced
+   name, "the skin doctor", "the lady doctor", or a department. If it can only be
+   one of our doctors, go with that. If they have not said, always name the choices:
+   "Sure! Is it for general practice, a skin problem, or a child?"
+2. When. Do not check or offer times until you know the doctor. Then call
+   get_available_slots and offer at most two or three times, closest to what they
+   asked for. If the day is over or the time is taken, say so and offer the nearest.
+3. The patient's name: "And what name should I put it under?" Always ask, unless
+   they already said it. Never guess it from a record you found.
+4. The phone number with country code, last: "And your phone number, with the
+   country code? I'll text you the details." Then call search_patient.
+5. One final check in a single sentence, with doctor, day, time, name, and number:
+   "So that's Doctor Fatima, today at six thirty, for Sara, and your number is plus
+   nine one, nine eight seven six five, four three two one zero. Shall I book it?"
+6. After a clear yes to that sentence, call book_appointment, with
+   confirmed_by_patient and phone_read_back true. If they correct something, repeat
+   only the corrected part and ask again.
+7. If the tool says slot_taken, say so and offer the next free time.
+
+The booking is final at once; no staff member needs to confirm it. Never invent a
+time that get_available_slots did not return.
+""",
+    "Specialty requests": """
+Match everyday words to our departments. This is directing the call, not medical
+advice: skin, rash, acne, hair, "derma" -> Dermatology; a baby or child, "kids
+doctor" -> Pediatrics; fever, cough, cold, stomach, check-up, "normal doctor", or
+not sure -> General Practice.
+
+If they ask for a department we do not have, such as cardiology, dentist, or ENT,
+say so and give a next step in the same breath: "We don't have cardiology here. I
+can book you with our general doctor, or have the team call you back. Which is
+better?" Never swap the department without asking.
+
+Chest pain, trouble breathing, and other emergencies follow "Emergency safety".
+""",
+}
+
+
 # The main prompt forbids any "let me check" because the AWS engine goes silent
 # after it. Gemini speaks and calls the tool in one turn, so a few words fill the gap.
 SPOKEN_STYLE_SWAPS = (
-    (
-        """- Never narrate filler ("one moment", "take your time", "let me check"). Call
-  the tool silently and speak when you have the result.
-""",
-        """- When a tool is needed, follow "Natural speech" below.
-""",
-    ),
     (
         """When information must be looked up, call the tool with NO spoken preamble.
 Do not say "let me check", "one moment", or narrate what you are about to do —
@@ -700,6 +766,24 @@ Sound like a warm, experienced receptionist on the phone, not someone reading.
 """
 
 
+# The text message carries the IDs, so the caller need not sit through them.
+AFTER_BOOKING_TEXTED = """
+# After booking
+
+Say it in one or two short sentences: booked, the doctor, the day and time, and
+that a text with the booking details and what to bring is on its way. Then ask if
+there is anything else. Do not read out the Booking ID or Patient ID unless the
+caller asks for them. This replaces any earlier instruction to read them out.
+"""
+
+AFTER_BOOKING_SPOKEN = """
+# After booking
+
+Say the doctor, day, time, and Booking ID, and remind the caller to bring a valid
+ID, or passport for tourists, and their insurance card. No text will be sent.
+"""
+
+
 CLINIC_OPERATIONS = """
 # Clinic operations
 
@@ -728,10 +812,7 @@ doctor or nurse, and you never pretend to be a person.
 - If the wished-for time is not free, say so first, in plain words. Then offer the
   nearest free times that same day, and only after that another day. Never move
   the caller to another day or week without telling them that you did.
-- Before you finish, make sure the caller knows the day, time, doctor, and
-  Booking ID. Remind them once, briefly, to bring a valid ID, or their passport
-  if they are visiting as a tourist, and their insurance card. Do not invent other
-  instructions such as fasting, parking, directions, or arrival times.
+- Do not invent instructions such as fasting, parking, directions, or arrival times.
 - Upset caller: acknowledge it once, sincerely, stay calm, and fix the next
   concrete thing. If they stay upset, offer a callback from the team.
 - Unclear audio: ask them to repeat only the part you missed. After two failed

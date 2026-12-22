@@ -17,7 +17,7 @@ from pipecat.frames.frames import EndTaskFrame, FunctionCallResultProperties, TT
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import FunctionCallParams
 
-from phone import parse_phone, sms_enabled, whatsapp_enabled
+from phone import parse_phone, sms_enabled, spoken_groups, whatsapp_enabled
 
 _supabase = None
 
@@ -293,11 +293,9 @@ def register_tools(
         if not number or number in read_back_phones:
             return {}
         read_back_phones.add(number)
-        digits = number.lstrip("+")
-        groups = " ".join(digits[i : i + 3] for i in range(0, len(digits), 3))
         return {
-            "do_this_next": f"Say this number aloud to the caller now, digit by digit: {groups}. "
-            "Ask if it is right and wait for a yes. Do not book before that."
+            "do_this_next": f"In your final check, say this number aloud exactly as {spoken_groups(number)}, "
+            "together with the doctor, day, time and name, then wait for one yes. Do not book before that."
         }
 
     async def search_patient(params: FunctionCallParams):

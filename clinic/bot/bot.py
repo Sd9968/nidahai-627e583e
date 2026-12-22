@@ -14,6 +14,8 @@ and streaming TTS (Cartesia/Aura) — see LATENCY_MODE env and README.
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import os
 import threading
 import time
@@ -26,7 +28,13 @@ from dotenv import load_dotenv
 from loguru import logger
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams
-from pipecat.frames.frames import LLMRunFrame, OutputAudioRawFrame, TTSSpeakFrame
+from pipecat.frames.frames import (
+    AudioRawFrame,
+    InputAudioRawFrame,
+    LLMRunFrame,
+    OutputAudioRawFrame,
+    TTSSpeakFrame,
+)
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.task import PipelineParams, PipelineTask
@@ -154,6 +162,7 @@ threading.Thread(target=_refresh_facts, daemon=True).start()
 
 async def run_gemini_bot(transport, runner_args, chosen_lang, from_number, call_sid):
     """Speech-to-speech call: Gemini replaces the STT, LLM, and TTS stages."""
+    hd = (call_sid or "").startswith(HD_PREFIX)
     lang = chosen_lang or "en"
     clip = load_greeting(lang, WELCOME[lang])
     instruction = build_system_prompt(multilingual=True) + await _load_roster()
@@ -190,7 +199,9 @@ async def run_gemini_bot(transport, runner_args, chosen_lang, from_number, call_
             ]
         ),
         params=PipelineParams(
-            audio_in_sample_rate=8000, audio_out_sample_rate=8000, enable_metrics=True
+            audio_in_sample_rate=HD_IN_RATE if hd else 8000,
+            audio_out_sample_rate=HD_OUT_RATE if hd else 8000,
+            enable_metrics=True,
         ),
     )
 
@@ -212,7 +223,10 @@ async def run_gemini_bot(transport, runner_args, chosen_lang, from_number, call_
         await call_session.finish()
         await task.cancel()
 
-    await PipelineRunner(handle_sigint=getattr(runner_args, "handle_sigint", True)).run(task)
+    try:
+        await PipelineRunner(handle_sigint=getattr(runner_args, "handle_sigint", True)).run(task)
+    finally:
+        await call_session.finish()  # also when the bot hangs up first
 
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
@@ -354,6 +368,11 @@ except Exception as _exc:  # pragma: no cover - keep the bot up even if this fai
     logger.warning(f"Could not register /whatsapp route: {_exc}")
 
 
+HD_PREFIX = "web-hd-"
+HD_IN_RATE = 16000
+HD_OUT_RATE = 24000
+
+
 class _WebAwareTwilioSerializer(TwilioFrameSerializer):
     """Browser calls use the same audio protocol but have no Twilio call to hang up."""
 
@@ -361,6 +380,30 @@ class _WebAwareTwilioSerializer(TwilioFrameSerializer):
         if (call_sid or "").startswith("web-"):
             kwargs["params"] = TwilioFrameSerializer.InputParams(auto_hang_up=False)
         super().__init__(stream_sid, call_sid, account_sid, auth_token, **kwargs)
+        # The website sends and plays 16-bit PCM instead of 8 kHz phone audio.
+        self._hd = (call_sid or "").startswith(HD_PREFIX)
+
+    async def serialize(self, frame):
+        if not (self._hd and isinstance(frame, AudioRawFrame)):
+            return await super().serialize(frame)
+        pcm = await self._output_resampler.resample(frame.audio, frame.sample_rate, HD_OUT_RATE)
+        if not pcm:
+            return None
+        payload = base64.b64encode(pcm).decode()
+        return json.dumps(
+            {"event": "media", "streamSid": self._stream_sid, "media": {"payload": payload}}
+        )
+
+    async def deserialize(self, data):
+        message = json.loads(data) if self._hd else {}
+        if message.get("event") != "media":
+            return await super().deserialize(data)
+        pcm = await self._input_resampler.resample(
+            base64.b64decode(message["media"]["payload"]), HD_IN_RATE, self._sample_rate
+        )
+        if not pcm:
+            return None
+        return InputAudioRawFrame(audio=pcm, num_channels=1, sample_rate=self._sample_rate)
 
 
 # create_transport looks this class up by name when each call connects.

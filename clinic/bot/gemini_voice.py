@@ -51,6 +51,6 @@ def build_gemini(
             system_instruction=system_instruction,
             # Silence that ends the caller's turn. Google's default is about 800 ms;
             # below 500 ms it starts cutting people off mid-sentence.
-            vad=GeminiVADParams(silence_duration_ms=int(os.getenv("GEMINI_SILENCE_MS", "500"))),
+            vad=GeminiVADParams(silence_duration_ms=int(os.getenv("GEMINI_SILENCE_MS", "700"))),
         ),
     )

@@ -30,6 +30,14 @@ def parse_phone(raw: str | None) -> str | None:
     return None
 
 
+def spoken_groups(e164: str) -> str:
+    """The way people say it: country code first, then the usual groups (+91, 98765, 43210)."""
+    number = phonenumbers.parse(e164)
+    national = format_number(number, PhoneNumberFormat.INTERNATIONAL).split(" ", 1)[-1]
+    groups = [" ".join(g) for g in re.split(r"[ -]", national)]
+    return f"plus {' '.join(str(number.country_code))}, " + ", ".join(groups)
+
+
 def sms_enabled() -> bool:
     """Text confirmations need Twilio credentials and a number that can send SMS."""
     has_key = os.getenv("TWILIO_API_KEY_SID") and os.getenv("TWILIO_API_KEY_SECRET")

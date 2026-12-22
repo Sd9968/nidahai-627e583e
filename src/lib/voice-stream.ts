@@ -1,29 +1,24 @@
 /**
  * Browser call straight to the NidahAI voice server, with no phone provider.
  *
- * The voice server already speaks the Media Streams protocol (8 kHz mu-law in
- * JSON WebSocket messages), so the browser uses the same protocol.
+ * Messages follow the Media Streams protocol the server already speaks for phone
+ * calls. A call id starting with "web-hd-" switches the audio from phone quality
+ * to 16-bit PCM: 16 kHz from the microphone, 24 kHz back.
  */
-const RATE = 8000;
-const FRAME = 160; // 20 ms
-
-export function encodeMuLaw(sample: number): number {
-  let s = Math.round(Math.max(-1, Math.min(1, sample)) * 32767);
-  const sign = s < 0 ? 0x80 : 0;
-  if (s < 0) s = -s;
-  s = Math.min(s, 32635) + 132;
-  let exp = 7;
-  for (let mask = 0x4000; (s & mask) === 0 && exp > 0; mask >>= 1) exp--;
-  return ~(sign | (exp << 4) | ((s >> (exp + 3)) & 0x0f)) & 0xff;
-}
-
-export function decodeMuLaw(byte: number): number {
-  const u = ~byte & 0xff;
-  const mag = ((((u & 0x0f) << 3) + 132) << ((u >> 4) & 7)) - 132;
-  return (u & 0x80 ? -mag : mag) / 32768;
-}
 
 export type VoiceStream = { close: () => void; setMuted: (m: boolean) => void };
+
+function toBase64(samples: Int16Array): string {
+  const bytes = new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength);
+  return btoa(String.fromCharCode(...bytes));
+}
+
+function fromBase64(text: string): Int16Array {
+  const raw = atob(text);
+  const bytes = new Uint8Array(raw.length - (raw.length % 2));
+  for (let i = 0; i < bytes.length; i++) bytes[i] = raw.charCodeAt(i);
+  return new Int16Array(bytes.buffer);
+}
 
 export async function openVoiceStream(opts: {
   url: string;
@@ -35,31 +30,26 @@ export async function openVoiceStream(opts: {
 }): Promise<VoiceStream> {
   const { url, language, mic, audio, onLive, onEnd } = opts;
   await audio.resume();
-  await audio.audioWorklet.addModule("/vendor/pcm-capture.js");
+  await audio.audioWorklet.addModule("/vendor/voice-audio.js");
 
-  const sid = `web-${crypto.randomUUID()}`;
+  const sid = `web-hd-${crypto.randomUUID()}`;
   const ws = new WebSocket(url);
-  const playing = new Set<AudioBufferSourceNode>();
   let muted = false;
   let live = false;
   let done = false;
-  let playAt = 0;
 
   const source = audio.createMediaStreamSource(mic);
-  const capture = new AudioWorkletNode(audio, "pcm-capture", { numberOfOutputs: 0 });
+  const capture = new AudioWorkletNode(audio, "mic-capture", { numberOfOutputs: 0 });
   source.connect(capture);
+  const player = new AudioWorkletNode(audio, "voice-player", { numberOfInputs: 0 });
+  player.connect(audio.destination);
 
-  const flush = () => {
-    playing.forEach((n) => n.stop());
-    playing.clear();
-    playAt = 0;
-  };
   const finish = (reason: "ended" | "failed") => {
     if (done) return;
     done = true;
     clearTimeout(timeout);
-    flush();
     source.disconnect();
+    player.disconnect();
     capture.port.onmessage = null;
     ws.close();
     onEnd(reason);
@@ -67,29 +57,13 @@ export async function openVoiceStream(opts: {
   // Without this, a dead voice server would look like a silent call.
   const timeout = setTimeout(() => finish("failed"), 15000);
 
-  // Average input samples down to 8 kHz, carrying the remainder across blocks.
-  const step = audio.sampleRate / RATE;
-  let sum = 0;
-  let count = 0;
-  let phase = 0;
-  let frame: number[] = [];
-  capture.port.onmessage = (e: MessageEvent<Float32Array>) => {
+  capture.port.onmessage = (e: MessageEvent<Int16Array>) => {
     if (ws.readyState !== WebSocket.OPEN) return;
-    for (const v of e.data) {
-      sum += v;
-      count++;
-      phase++;
-      if (phase < step) continue;
-      phase -= step;
-      frame.push(encodeMuLaw(muted ? 0 : sum / count));
-      sum = 0;
-      count = 0;
-      if (frame.length === FRAME) {
-        const payload = btoa(String.fromCharCode(...frame));
-        ws.send(JSON.stringify({ event: "media", streamSid: sid, media: { payload } }));
-        frame = [];
-      }
-    }
+    const payload = toBase64(muted ? new Int16Array(e.data.length) : e.data);
+    ws.send(JSON.stringify({ event: "media", streamSid: sid, media: { payload } }));
+  };
+  player.port.onmessage = (e: MessageEvent<string>) => {
+    if (e.data === "drained") finish("ended");
   };
 
   ws.onopen = () => {
@@ -109,29 +83,23 @@ export async function openVoiceStream(opts: {
   };
   ws.onmessage = (e) => {
     const msg = JSON.parse(String(e.data)) as { event?: string; media?: { payload: string } };
-    if (msg.event === "clear") return flush(); // caller interrupted
+    if (msg.event === "clear") return player.port.postMessage("clear"); // caller interrupted
     if (msg.event !== "media" || !msg.media) return;
     if (!live) {
       live = true;
       clearTimeout(timeout);
       onLive();
     }
-    const raw = atob(msg.media.payload);
-    if (!raw.length) return;
-    const buf = audio.createBuffer(1, raw.length, RATE);
-    const out = buf.getChannelData(0);
-    for (let i = 0; i < raw.length; i++) out[i] = decodeMuLaw(raw.charCodeAt(i));
-    const node = audio.createBufferSource();
-    node.buffer = buf;
-    node.connect(audio.destination);
-    playAt = Math.max(playAt, audio.currentTime + 0.06);
-    node.start(playAt);
-    playAt += buf.duration;
-    playing.add(node);
-    node.onended = () => playing.delete(node);
+    player.port.postMessage(fromBase64(msg.media.payload));
   };
-  ws.onerror = () => finish("failed");
-  ws.onclose = () => finish(live ? "ended" : "failed");
+  ws.onerror = () => finish(live ? "ended" : "failed");
+  ws.onclose = () => {
+    if (done) return;
+    if (!live) return finish("failed");
+    // The server hangs up once the goodbye is sent; let the caller hear all of it.
+    player.port.postMessage("drain");
+    setTimeout(() => finish("ended"), 10000);
+  };
 
   return {
     setMuted: (m) => {
