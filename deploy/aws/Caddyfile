@@ -1,0 +1,20 @@
+# Public entry point. Only the website and its call socket are exposed.
+YOUR_DOMAIN {
+	encode zstd gzip
+	header X-Robots-Tag "noindex, nofollow"
+
+	# Calls are accepted only from pages on this same site.
+	@call {
+		path /ws
+		header Origin https://{host}
+	}
+	handle @call {
+		reverse_proxy 127.0.0.1:7860
+	}
+	handle /ws {
+		respond 403
+	}
+	handle {
+		reverse_proxy 127.0.0.1:3000
+	}
+}

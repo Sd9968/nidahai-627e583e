@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import re
-from datetime import datetime, timezone
+import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -14,6 +16,8 @@ from pipecat.adapters.schemas.tools_schema import ToolsSchema
 from pipecat.frames.frames import EndTaskFrame, FunctionCallResultProperties, TTSSpeakFrame
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import FunctionCallParams
+
+from phone import parse_phone, sms_enabled, spoken_groups, whatsapp_enabled
 
 _supabase = None
 
@@ -62,6 +66,177 @@ def _normalize_scheduled_at(value: str | None) -> str | None:
     return dt.isoformat()
 
 
+def is_uuid(value: str | None) -> bool:
+    try:
+        uuid.UUID(value or "")
+        return True
+    except ValueError:
+        return False
+
+
+def resolve_patient_id(sb, clinic_id: str, value: str | None, phone: str | None) -> str | None:
+    """Accept a real record id, or a spoken P#### code only if the phone matches it.
+
+    The model sometimes invents a code; the phone check stops a booking landing on
+    a stranger's record.
+    """
+    if not value:
+        return None
+    column = "id" if is_uuid(value) else "ref_code"
+    query = sb.table("patients").select("id,phone_primary").eq(column, value.strip())
+    found = _clinic_filter(query, clinic_id).limit(1).execute().data
+    if not found:
+        return None
+    if column == "ref_code" and phone_tail(found[0]["phone_primary"]) != phone_tail(phone):
+        return None
+    return found[0]["id"]
+
+
+def never_silent(handler):
+    """A failed tool must still answer the model, or the caller hears dead air."""
+
+    @functools.wraps(handler)
+    async def wrapped(params: FunctionCallParams):
+        try:
+            await handler(params)
+        except Exception as exc:
+            logger.exception(f"Tool {handler.__name__} failed: {exc}")
+            await params.result_callback(
+                {
+                    "ok": False,
+                    "error": "system_error",
+                    "message": "Nothing was saved. Apologise briefly, then try once more or offer a callback.",
+                }
+            )
+
+    return wrapped
+
+
+def resolve_doctor_id(sb, clinic_id: str, value: str | None) -> str | None:
+    """The model often passes "Ahmed" or "Dr. Ahmed" where an id is expected."""
+    value = (value or "").strip()
+    if not value:
+        return None
+    try:
+        return str(uuid.UUID(value))
+    except ValueError:
+        pass
+    words = [
+        w
+        for w in re.sub(r"[^\w\s]", " ", value.lower()).split()
+        if w not in ("dr", "doctor", "د", "دكتور", "دكتورة", "الدكتور", "الدكتورة")
+    ]
+    docs = _clinic_filter(sb.table("doctors").select("id,name_en,name_ar"), clinic_id)
+    matches = [
+        d["id"]
+        for d in docs.eq("active", True).execute().data or []
+        if words and all(w in f"{d['name_en']} {d['name_ar']}".lower() for w in words)
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def doctor_roster(clinic_id: str) -> str:
+    """Prompt section listing the real doctors, so the model never guesses at them."""
+    sb = get_supabase()
+    if not sb:
+        return ""
+    docs = _clinic_filter(
+        sb.table("doctors").select(
+            "id,name_en,name_ar,specialty,doctor_availability(day_of_week,start_time,end_time)"
+        ),
+        clinic_id,
+    )
+    lines = []
+    for d in docs.eq("active", True).execute().data or []:
+        days: dict[int, list[str]] = {}
+        for a in d["doctor_availability"]:
+            days.setdefault(a["day_of_week"], []).append(f"{a['start_time'][:5]}-{a['end_time'][:5]}")
+        names = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+        hours = "; ".join(f"{names[k]} {', '.join(sorted(v))}" for k, v in sorted(days.items()))
+        lines.append(
+            f"- {d['name_en']} / {d['name_ar']} | {d['specialty']} | doctor_id {d['id']} | {hours}"
+        )
+    if not lines:
+        return ""
+    return (
+        "\n\n# Clinic doctors and weekly hours (Asia/Riyadh)\n\n"
+        + "\n".join(lines)
+        + "\n\nThis is the complete list. Pass the exact doctor_id to tools and never read it aloud. "
+        "Still call get_available_slots to see which times are already booked."
+    )
+
+
+def clinic_facts(clinic_id: str) -> str:
+    """Everything callers commonly ask about, so those answers need no lookup."""
+    sb = get_supabase()
+    if not sb:
+        return ""
+    rows = (
+        sb.table("clinics")
+        .select("name_en,name_ar,address_en,address_ar,city,working_hours")
+        .eq("id", clinic_id)
+        .limit(1)
+        .execute()
+        .data
+    )
+    if not rows:
+        return doctor_roster(clinic_id)
+    c = rows[0]
+    hours = c.get("working_hours") or {}
+    week = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+    opening = "; ".join(f"{d.title()} {hours.get(d) or 'closed'}" for d in week)
+    return (
+        "\n\n# Clinic facts\n\n"
+        f"- Name: {c['name_en']} / {c['name_ar']}\n"
+        f"- Address: {c['address_en']} / {c['address_ar']}\n"
+        f"- Reception hours: {opening}\n"
+        "- Appointments follow each doctor's own hours below, which can run later."
+        + doctor_roster(clinic_id)
+    )
+
+
+def free_times(day: datetime, windows: list[dict], booked: list[str], visit: int) -> list[str]:
+    """Exact bookable start times, so the model never has to work them out."""
+    step = max(visit, 30)  # callers think in hours and half hours
+    now = datetime.now(day.tzinfo)
+    taken = [datetime.combine(day.date(), datetime.strptime(b, "%H:%M").time(), day.tzinfo) for b in booked]
+    out = []
+    for w in windows:
+        t = datetime.combine(day.date(), datetime.fromisoformat(f"2000-01-01T{w['start_time']}").time(), day.tzinfo)
+        end = datetime.combine(day.date(), datetime.fromisoformat(f"2000-01-01T{w['end_time']}").time(), day.tzinfo)
+        while t < end:
+            if t > now and all(abs((t - b).total_seconds()) >= visit * 60 for b in taken):
+                out.append(t.strftime("%H:%M"))
+            t += timedelta(minutes=step)
+    return out
+
+
+def slot_problem(sb, doctor_id: str | None, scheduled_at: str | None) -> str | None:
+    """Why this doctor cannot be booked at this time, or None if the time is fine."""
+    try:
+        when = datetime.fromisoformat(scheduled_at or "").astimezone(ZoneInfo(CLINIC_TZ))
+    except ValueError:
+        return "Invalid date or time; use YYYY-MM-DDTHH:MM."
+    if when <= datetime.now(timezone.utc):
+        return "That time is in the past; offer a future time."
+    if not doctor_id:
+        return "doctor_id is required; take it from get_available_slots."
+    windows = (
+        sb.table("doctor_availability")
+        .select("start_time,end_time")
+        .eq("doctor_id", doctor_id)
+        .eq("day_of_week", when.isoweekday() % 7)  # 0 = Sunday
+        .execute()
+        .data
+        or []
+    )
+    clock = when.strftime("%H:%M:%S")
+    if any(w["start_time"] <= clock < w["end_time"] for w in windows):
+        return None
+    hours = ", ".join(f"{w['start_time'][:5]}-{w['end_time'][:5]}" for w in windows)
+    return f"The doctor's hours on {when:%A %Y-%m-%d}: {hours or 'not working'}. Offer another time."
+
+
 def get_supabase():
     global _supabase
     if _supabase is not None:
@@ -101,19 +276,33 @@ def register_tools(
 
     def _resolve_appt_id(sb, args) -> str | None:
         """Appointment UUID from an explicit id or a spoken booking code (B####)."""
-        if args.get("appointment_id"):
+        if is_uuid(args.get("appointment_id")):
             return args.get("appointment_id")
-        ref = _norm_ref(args.get("appointment_ref"))
+        ref = _norm_ref(args.get("appointment_ref") or args.get("appointment_id"))
         if not ref:
             return None
         r = _clinic_filter(sb.table("appointments").select("id").eq("ref_code", ref), clinic_id)
         d = r.limit(1).execute().data
         return d[0]["id"] if d else None
 
+    # Numbers the model has been told to say aloud. A wrong digit would send the
+    # confirmation text to a stranger, so booking needs the number to be in here.
+    read_back_phones: set[str] = set()
+
+    def ask_read_back(number: str | None) -> dict[str, str]:
+        if not number or number in read_back_phones:
+            return {}
+        read_back_phones.add(number)
+        return {
+            "do_this_next": f"In your final check, say this number aloud exactly as {spoken_groups(number)}, "
+            "together with the doctor, day, time and name, then wait for one yes. Do not book before that."
+        }
+
     async def search_patient(params: FunctionCallParams):
         args = params.arguments or {}
         phone = (args.get("phone") or "").strip()
         patient_ref = _norm_ref(args.get("patient_ref"))
+        read_back = ask_read_back(parse_phone(phone)) if phone and not caller_number else {}
         sb = get_supabase()
         if not sb:
             await params.result_callback(
@@ -135,10 +324,24 @@ def register_tools(
         q = _clinic_filter(q, clinic_id)
         res = q.order("created_at", desc=True).limit(1).execute()
         if res.data:
-            await params.result_callback({"found": True, "patient": res.data[0]})
+            await params.result_callback({"found": True, "patient": res.data[0], **read_back})
+        elif phone and not patient_ref and not parse_phone(phone):
+            await params.result_callback(
+                {
+                    "found": False,
+                    "error": "invalid_phone",
+                    "message": "This number has the wrong length or format for its country. If the "
+                    "caller is still saying it, let them finish; otherwise ask for it again.",
+                }
+            )
         else:
             await params.result_callback(
-                {"found": False, "phone": phone or None, "patient_ref": patient_ref or None}
+                {
+                    "found": False,
+                    "phone": phone or None,
+                    "patient_ref": patient_ref or None,
+                    **read_back,
+                }
             )
 
     async def get_available_slots(params: FunctionCallParams):
@@ -171,9 +374,11 @@ def register_tools(
             "id,name_en,name_ar,specialty,consultation_duration_mins"
         )
         dq = _clinic_filter(dq, clinic_id)
+        # An unrecognised name lists every doctor so the bot can offer real ones.
+        doctor_id = resolve_doctor_id(sb, clinic_id, doctor_id)
         if doctor_id:
             dq = dq.eq("id", doctor_id)
-        if specialty:
+        elif specialty:
             dq = dq.ilike("specialty", f"%{specialty}%")
         doctors = dq.eq("active", True).execute().data or []
 
@@ -197,30 +402,71 @@ def register_tools(
             )
             return
 
+        try:
+            day = datetime.strptime(date or "", "%Y-%m-%d").replace(tzinfo=ZoneInfo(CLINIC_TZ))
+        except ValueError:
+            await params.result_callback({"slots": [], "error": "date must be YYYY-MM-DD"})
+            return
+
         slots: list[dict[str, Any]] = []
         for doc in doctors:
-            avail = (
-                sb.table("doctor_availability").select("*").eq("doctor_id", doc["id"]).execute().data
+            taken = (
+                sb.table("appointments")
+                .select("scheduled_at")
+                .eq("doctor_id", doc["id"])
+                .in_("status", ["confirmed", "pending_confirmation"])
+                .gte("scheduled_at", day.isoformat())
+                .lt("scheduled_at", (day + timedelta(days=1)).isoformat())
+                .execute()
+                .data
                 or []
             )
-            for a in avail[:2]:
+            booked = [
+                datetime.fromisoformat(t["scheduled_at"])
+                .astimezone(ZoneInfo(CLINIC_TZ))
+                .strftime("%H:%M")
+                for t in taken
+            ]
+            avail = (
+                sb.table("doctor_availability").select("*").eq("doctor_id", doc["id"]).eq("day_of_week", day.isoweekday() % 7).order("start_time").execute().data
+                or []
+            )
+            visit = int(doc.get("consultation_duration_mins") or 30)
+            times = free_times(day, avail, booked, visit)
+            if avail:
                 slots.append(
                     {
                         "doctor_id": doc["id"],
                         "doctor_name": doc.get("name_en") or doc.get("name_ar"),
                         "specialty": doc.get("specialty"),
-                        "day_of_week": a.get("day_of_week"),
-                        "window": f"{a.get('start_time')}-{a.get('end_time')}",
-                        "requested_date": date,
-                        "note": "Offer a concrete time within this window; prayer times are blocked in DB.",
+                        "free_times": times,
+                        "already_booked": booked,
                     }
                 )
-        await params.result_callback({"date": date, "slots": slots[:6]})
+        await params.result_callback({
+                "date": date,
+                "weekday": day.strftime("%A"),
+                "slots": slots,
+                "note": "These are 24-hour Riyadh times. If the caller's wished time is in "
+                "free_times it IS free: say so. Otherwise offer the nearest two or three."
+                if slots
+                else "No doctor works that day. Offer another day.",
+            })
 
     async def book_appointment(params: FunctionCallParams):
         args = params.arguments or {}
         if not args.get("confirmed_by_patient"):
             await params.result_callback({"ok": False, "error": "patient_confirmation_required"})
+            return
+        spoken_phone = parse_phone(args.get("patient_phone"))
+        if (
+            not caller_number
+            and spoken_phone
+            and not (args.get("phone_read_back") and spoken_phone in read_back_phones)
+        ):
+            await params.result_callback(
+                {"ok": False, "error": "phone_not_read_back", **ask_read_back(spoken_phone)}
+            )
             return
         scheduled_at = _normalize_scheduled_at(args.get("scheduled_at"))
         sb = get_supabase()
@@ -237,7 +483,10 @@ def register_tools(
 
         # The agent is autonomous: a free slot is booked AND confirmed immediately.
         # Guard against double-booking so an "available slot" is genuinely free.
-        doctor_id = args.get("doctor_id")
+        doctor_id = resolve_doctor_id(sb, clinic_id, args.get("doctor_id"))
+        if problem := slot_problem(sb, doctor_id, scheduled_at):
+            await params.result_callback({"ok": False, "error": "bad_time", "message": problem})
+            return
         if doctor_id and scheduled_at:
             conflict = (
                 sb.table("appointments")
@@ -257,9 +506,19 @@ def register_tools(
         # Prefer the number they called from; fall back to what they told us.
         # Always normalize: an unnormalized number is unusable for WhatsApp and
         # never matches a later lookup.
-        patient_phone = clean_phone(caller_number) or clean_phone(args.get("patient_phone"))
+        patient_phone = parse_phone(caller_number) or parse_phone(args.get("patient_phone"))
+        patient_id = resolve_patient_id(sb, clinic_id, args.get("patient_id"), patient_phone)
+        if not patient_phone and not patient_id:
+            await params.result_callback(
+                {
+                    "ok": False,
+                    "error": "invalid_phone",
+                    "message": "Not booked: that phone number does not fit its country's format. "
+                    "Ask for the country code and the full number again, then read it back.",
+                }
+            )
+            return
 
-        patient_id = args.get("patient_id")
         if not patient_id:
             insert = {
                 "clinic_id": clinic_id or None,
@@ -303,13 +562,12 @@ def register_tools(
             from messaging import (
                 resolve_caller_number,
                 send_booking_confirmation,
-                whatsapp_enabled,
             )
 
-            if not whatsapp_enabled():
+            if not (sms_enabled() or whatsapp_enabled()):
                 return
             doctor_name = None
-            did = args.get("doctor_id")
+            did = doctor_id
             if did:
                 dq = await _a.to_thread(
                     lambda: sb.table("doctors").select("name_en,name_ar").eq("id", did).limit(1).execute()
@@ -325,7 +583,7 @@ def register_tools(
                     patient_name = pq.data[0].get("name")
             # Prefer the caller's own number (caller ID); resolve via Twilio if needed.
             recipient = caller_number
-            if not recipient:
+            if not recipient and not (call_sid or "").startswith("web-"):
                 recipient = await _a.to_thread(resolve_caller_number, None, call_sid)
             recipient = clean_phone(recipient) or patient_phone
             # Key the patient record to the number they called from so WhatsApp
@@ -388,11 +646,15 @@ def register_tools(
             return
 
         # Target doctor: the new one if changing, else the appointment's current doctor.
-        doctor_id = args.get("doctor_id")
+        doctor_id = resolve_doctor_id(sb, clinic_id, args.get("doctor_id"))
         if not doctor_id and appt_id:
             cur = sb.table("appointments").select("doctor_id").eq("id", appt_id).limit(1).execute()
             if cur.data:
                 doctor_id = cur.data[0].get("doctor_id")
+
+        if problem := slot_problem(sb, doctor_id, new_at):
+            await params.result_callback({"ok": False, "error": "bad_time", "message": problem})
+            return
 
         # Ensure the new time is free (ignoring this appointment itself).
         if doctor_id and new_at:
@@ -418,7 +680,7 @@ def register_tools(
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
         if args.get("doctor_id"):
-            update["doctor_id"] = args["doctor_id"]
+            update["doctor_id"] = doctor_id
         res = sb.table("appointments").update(update).eq("id", appt_id).execute()
         await params.result_callback(
             {"ok": True, "status": "confirmed", "appointment": res.data[0] if res.data else None}
@@ -432,6 +694,8 @@ def register_tools(
             return
         patient_id = args.get("patient_id")
         patient_ref = _norm_ref(args.get("patient_ref"))
+        if patient_id and not is_uuid(patient_id):
+            patient_ref, patient_id = patient_ref or _norm_ref(patient_id), None
         if not patient_id and patient_ref:
             pq = _clinic_filter(
                 sb.table("patients").select("id").eq("ref_code", patient_ref).limit(1), clinic_id
@@ -533,7 +797,8 @@ def register_tools(
         )
         # Farewell flows downstream through TTS; EndTaskFrame then ends the task
         # gracefully, so the EndFrame drains behind the goodbye audio.
-        await params.llm.push_frame(TTSSpeakFrame(goodbye))
+        if not getattr(params.llm, "speaks_directly", False):
+            await params.llm.push_frame(TTSSpeakFrame(goodbye))
         await params.llm.push_frame(EndTaskFrame(), FrameDirection.UPSTREAM)
 
     schemas = [
@@ -579,8 +844,19 @@ def register_tools(
                     ),
                 },
                 "confirmed_by_patient": {"type": "boolean"},
+                "phone_read_back": {
+                    "type": "boolean",
+                    "description": "True only if you said the whole phone number aloud in this "
+                    "call and the caller then agreed that it is correct.",
+                },
             },
-            required=["doctor_id", "scheduled_at", "confirmed_by_patient", "patient_phone"],
+            required=[
+                "doctor_id",
+                "scheduled_at",
+                "confirmed_by_patient",
+                "patient_phone",
+                "phone_read_back",
+            ],
             handler=book_appointment,
         ),
         FunctionSchema(
@@ -676,5 +952,7 @@ def register_tools(
         ),
     ]
 
+    for schema in schemas:
+        schema._handler = never_silent(schema.handler)
     tools = ToolsSchema(standard_tools=schemas)
     return tools

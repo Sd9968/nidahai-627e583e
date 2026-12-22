@@ -1,4 +1,4 @@
-pipecat-ai[websocket,silero,runner,aws,anthropic,webrtc]==1.5.0
+pipecat-ai[websocket,silero,runner,aws,anthropic,webrtc,google]==1.5.0
 pipecat-plugins-munsit>=0.2.0
 python-dotenv==1.2.2
 supabase>=2.10.0
@@ -7,3 +7,4 @@ aiohttp>=3.10.0
 boto3>=1.35.0
 twilio>=9.0.0
 loguru>=0.7.0
+phonenumbers>=8.13

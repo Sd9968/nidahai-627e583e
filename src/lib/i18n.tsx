@@ -49,9 +49,9 @@ const en: Dict = {
     "Microphone is blocked. In Chrome, tap the lock/settings icon in the address bar → Site settings → Microphone → Allow, then tap Call again.",
   "phone.err.mic.busy":
     "Another app or tab is using your microphone. Close it, then tap Call again.",
-  "phone.err.mic.unsupported": "This browser can't use the mic. Dial the number below instead.",
+  "phone.err.mic.unsupported": "This browser can't use the microphone. Try Chrome, Safari or Edge.",
   "phone.err.mic.insecure":
-    "Mic access is blocked here. Open nidahai.com directly in your browser (not in an in-app browser) and tap Call again.",
+    "Mic access is blocked here. Open this page directly in your browser (not in an in-app browser) and tap Call again.",
   "phone.err.generic": "Couldn't start the call. Please try again.",
   "phone.browser": "Call in browser",
   "phone.bubble1": "Hello! How can I help you today?",
@@ -202,9 +202,9 @@ const ar: Dict = {
   "phone.err.mic":
     "الميكروفون محجوب. في Chrome اضغط رمز القفل في شريط العنوان ← إعدادات الموقع ← الميكروفون ← السماح، ثم اضغط اتصال.",
   "phone.err.mic.busy": "تطبيق أو تبويب آخر يستخدم الميكروفون. أغلقه ثم اضغط اتصال مرة أخرى.",
-  "phone.err.mic.unsupported": "هذا المتصفح لا يدعم الميكروفون. اتصل بالرقم أدناه.",
+  "phone.err.mic.unsupported": "هذا المتصفح لا يدعم الميكروفون. جرّب Chrome أو Safari أو Edge.",
   "phone.err.mic.insecure":
-    "الوصول للميكروفون محجوب هنا. افتح nidahai.com في المتصفح مباشرة (وليس داخل تطبيق) ثم اضغط اتصال.",
+    "الوصول للميكروفون محجوب هنا. افتح هذه الصفحة في المتصفح مباشرة (وليس داخل تطبيق) ثم اضغط اتصال.",
   "phone.err.generic": "تعذر بدء المكالمة. حاول مرة أخرى.",
   "phone.browser": "اتصال من المتصفح",
   "phone.bubble1": "مرحباً! كيف يمكنني مساعدتك اليوم؟",

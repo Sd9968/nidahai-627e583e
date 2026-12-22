@@ -51,6 +51,8 @@ class CallSession:
     def set_outcome(self, outcome: str) -> None:
         self._outcome = outcome
 
+    _finished = False
+
     async def start(self) -> str | None:
         sb = get_supabase()
         if not sb:
@@ -79,8 +81,9 @@ class CallSession:
         return None
 
     async def finish(self, summary: str | None = None) -> None:
-        if not self._call_id:
+        if not self._call_id or self._finished:
             return
+        self._finished = True
         recording_key = await self._fetch_and_store_recording()
         patch: dict[str, Any] = {
             "ended_at": datetime.now(timezone.utc).isoformat(),
@@ -158,7 +161,7 @@ class CallSession:
 
     async def _fetch_and_store_recording(self) -> str | None:
         """Download Twilio recording (if any) and upload to S3. Returns object key."""
-        if not self._twilio_call_sid:
+        if not self._twilio_call_sid or self._twilio_call_sid.startswith("web-"):
             return None
         account = os.getenv("TWILIO_ACCOUNT_SID")
         token = os.getenv("TWILIO_AUTH_TOKEN")

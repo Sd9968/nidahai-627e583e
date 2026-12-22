@@ -18,11 +18,11 @@ from pipecat.services.aws.stt import AWSTranscribeSTTService
 from pipecat.transcriptions.language import Language
 
 
-def build_stt() -> AWSTranscribeSTTService:
+def build_stt(lang: str | None = None) -> AWSTranscribeSTTService:
     region = os.getenv("AWS_REGION", "ap-south-1")
     access_key = os.getenv("AWS_ACCESS_KEY_ID")
     secret_key = os.getenv("AWS_SECRET_ACCESS_KEY")
-    default_lang = os.getenv("STT_DEFAULT_LANG", "en").lower().strip()
+    default_lang = lang or os.getenv("STT_DEFAULT_LANG", "en").lower().strip()
     if default_lang not in ("ar", "en"):
         default_lang = "en"
 

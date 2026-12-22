@@ -1,0 +1,4 @@
+{"Version":"2012-10-17","Statement":[
+{"Sid":"Claude","Effect":"Allow","Action":["bedrock:InvokeModel","bedrock:InvokeModelWithResponseStream"],"Resource":["arn:aws:bedrock:*::foundation-model/anthropic.claude-*","arn:aws:bedrock:*:YOUR_ACCOUNT_ID:inference-profile/*anthropic.claude-*"]},
+{"Sid":"Speech","Effect":"Allow","Action":["polly:SynthesizeSpeech","transcribe:StartStreamTranscription","transcribe:StartStreamTranscriptionWebSocket"],"Resource":"*"},
+{"Sid":"Recordings","Effect":"Allow","Action":["s3:PutObject","s3:GetObject"],"Resource":"arn:aws:s3:::nidahai-recordings-dev-YOUR_ACCOUNT_ID/*"}]}
