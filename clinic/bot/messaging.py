@@ -62,11 +62,13 @@ def _now_iso() -> str:
 def _twilio_client():
     sid = os.getenv("TWILIO_ACCOUNT_SID")
     tok = os.getenv("TWILIO_AUTH_TOKEN")
-    if not sid or not tok:
+    key, secret = os.getenv("TWILIO_API_KEY_SID"), os.getenv("TWILIO_API_KEY_SECRET")
+    if not sid or not (tok or (key and secret)):
         return None
     from twilio.rest import Client
 
-    return Client(sid, tok)
+    # An API key is preferred: it can be revoked without changing the account token.
+    return Client(key, secret, sid) if key and secret else Client(sid, tok)
 
 
 def resolve_caller_number(from_number: str | None, call_sid: str | None) -> str | None:

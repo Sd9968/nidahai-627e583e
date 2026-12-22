@@ -32,8 +32,11 @@ def parse_phone(raw: str | None) -> str | None:
 
 def sms_enabled() -> bool:
     """Text confirmations need Twilio credentials and a number that can send SMS."""
-    return os.getenv("SMS_CONFIRMATIONS", "false").lower() in ("1", "true", "yes") and all(
-        os.getenv(k) for k in ("TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_PHONE_NUMBER")
+    has_key = os.getenv("TWILIO_API_KEY_SID") and os.getenv("TWILIO_API_KEY_SECRET")
+    return (
+        os.getenv("SMS_CONFIRMATIONS", "false").lower() in ("1", "true", "yes")
+        and bool(os.getenv("TWILIO_ACCOUNT_SID") and os.getenv("TWILIO_PHONE_NUMBER"))
+        and bool(has_key or os.getenv("TWILIO_AUTH_TOKEN"))
     )
 
 

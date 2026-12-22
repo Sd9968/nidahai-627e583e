@@ -158,7 +158,7 @@ class CallSession:
 
     async def _fetch_and_store_recording(self) -> str | None:
         """Download Twilio recording (if any) and upload to S3. Returns object key."""
-        if not self._twilio_call_sid:
+        if not self._twilio_call_sid or self._twilio_call_sid.startswith("web-"):
             return None
         account = os.getenv("TWILIO_ACCOUNT_SID")
         token = os.getenv("TWILIO_AUTH_TOKEN")
