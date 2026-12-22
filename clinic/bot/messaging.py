@@ -121,7 +121,7 @@ def format_when(scheduled_at: str | None) -> str:
         return str(scheduled_at)
 
 
-SMS_LIMIT = 160  # characters in one text; a longer one is charged as two
+SMS_LIMIT = 306  # plain characters in two texts, which is what a full message costs
 
 
 def _plain(text: str | None) -> str:
@@ -132,35 +132,52 @@ def _plain(text: str | None) -> str:
 
 
 def sms_body(patient_name, scheduled_at, doctor_name, booking_ref=None) -> str:
-    """The booking confirmation, always short and plain enough to be charged as one text."""
-    when = "your selected time"
+    """The full booking confirmation, plain enough never to be charged as more than two."""
+    date = time = ""
     if scheduled_at:
         dt, zone = datetime.fromisoformat(scheduled_at), ZoneInfo(CLINIC_TZ)
         dt = dt.astimezone(zone) if dt.tzinfo else dt.replace(tzinfo=zone)
-        when = dt.strftime("%a %-d %b, %-I:%M %p")
-    top = "NidahAI Clinic: booked"
-    end = [f"ID {booking_ref}"] if booking_ref else []
-    end.append("Bring ID and insurance card")
-    if link := os.getenv("CLINIC_MAP_URL"):
-        end.append(f"Map: {link}")
-    room = SMS_LIMIT - len("\n".join([top, when, *end]))
-    doctor = _plain(doctor_name)[: min(40, max(0, room - 1))].strip()
-    room -= len(doctor) + 1 if doctor else 0
-    name = _plain(patient_name)[: max(0, room - 1)].strip()
-    return "\n".join(x for x in [top, name, when, doctor, *end] if x)
+        date = dt.strftime("%A, %-d %b")
+        time = dt.strftime("%-I:%M %p") + " (Riyadh)"
+    address, link = _plain(os.getenv("CLINIC_ADDRESS")), os.getenv("CLINIC_MAP_URL")
+    contact = os.getenv("CLINIC_CONTACT")
+
+    def text(name, doctor):
+        def lines(*pairs):
+            return "\n".join(f"{label}: {value}" for label, value in pairs if value)
+
+        parts = [
+            f"{CLINIC_NAME_EN}\nAppointment confirmed",
+            lines(
+                ("Name", name), ("Date", date), ("Time", time),
+                ("Doctor", doctor), ("Booking ID", booking_ref),
+            ),
+            lines(("Address", address), ("Map", link), ("Contact", contact)),
+            "Bring: ID or passport, insurance card",
+        ]
+        return "\n\n".join(p for p in parts if p)
+
+    name, doctor = _plain(patient_name), _plain(doctor_name)
+    over = len(text(name, doctor)) - SMS_LIMIT
+    if over > 0:  # only a very long name gets here
+        doctor = doctor[:40].strip()
+        over = len(text(name, doctor)) - SMS_LIMIT
+        name = name[: max(1, len(name) - max(0, over))].strip()
+    return text(name, doctor)
 
 
 def _send_sms(to: str, body: str) -> str:
     """Send one text and return who carried it. Blocking.
 
-    With SMS_VIA_AWS on, AWS goes first and Twilio takes over when AWS refuses.
-    Countries where AWS needs a registered sender name go straight to Twilio.
+    With SMS_VIA_AWS on, AWS goes first in the countries where we own a sender name,
+    and Twilio takes over when AWS refuses. Elsewhere it is always Twilio: AWS accepts
+    a text without a sender name, but it may never arrive.
     """
     import phonenumbers
 
     country = phonenumbers.region_code_for_number(phonenumbers.parse(to))
-    skip = os.getenv("SMS_AWS_SKIP", "SA,AE").replace(" ", "").split(",")
-    if os.getenv("SMS_VIA_AWS", "false").lower() in ("1", "true", "yes") and country not in skip:
+    ours = os.getenv("SMS_AWS_COUNTRIES", "").replace(" ", "").split(",")
+    if os.getenv("SMS_VIA_AWS", "false").lower() in ("1", "true", "yes") and country in ours:
         try:
             import boto3
             from botocore.config import Config
@@ -171,7 +188,10 @@ def _send_sms(to: str, body: str) -> str:
                 config=Config(connect_timeout=2, read_timeout=5, retries={"total_max_attempts": 1}),
             )
             sms.send_text_message(
-                DestinationPhoneNumber=to, MessageBody=body, MessageType="TRANSACTIONAL"
+                DestinationPhoneNumber=to,
+                OriginationIdentity=os.getenv("SMS_AWS_SENDER", "NIDAHAI"),
+                MessageBody=body,
+                MessageType="TRANSACTIONAL",
             )
             return "AWS"
         except Exception as e:

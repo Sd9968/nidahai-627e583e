@@ -35,6 +35,10 @@ http://127.0.0.1:5555 {
 	handle /ws {
 		respond 403
 	}
+	# The short link in booking texts. Put the clinic's exact Google Maps link here.
+	handle /map {
+		redir "https://www.google.com/maps/search/?api=1&query=King+Fahd+Road+Riyadh" 302
+	}
 	handle {
 		reverse_proxy 127.0.0.1:3000
 	}

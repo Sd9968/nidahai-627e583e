@@ -34,5 +34,7 @@ private (never served on the web) and calls older than 30 days are removed
 
 `SMS_VIA_AWS=true` in `bot.env` sends booking texts with AWS End User Messaging in
 `AWS_REGION`, and falls back to Twilio when AWS refuses one. The bot's AWS user needs
-`sms-voice:SendTextMessage`. Countries in `SMS_AWS_SKIP` (default `SA,AE`, where a sender
-name must be registered first) always use Twilio. `CLINIC_MAP_URL` adds a map link.
+`sms-voice:SendTextMessage`. AWS is used only for `SMS_AWS_COUNTRIES` (such as `FR`): add a
+country after requesting the sender name `SMS_AWS_SENDER` for it in AWS and receiving a test
+text there. Others always use Twilio. `CLINIC_ADDRESS`,
+`CLINIC_MAP_URL` and `CLINIC_CONTACT` add the address, a map link and a phone number; `/map` in the Caddyfile is where it leads.
