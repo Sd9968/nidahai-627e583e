@@ -30,6 +30,38 @@ function escapeHtml(s: string) {
     .replace(/'/g, "&#39;");
 }
 
+/** Saves the request in our own database. The token can only add website leads. */
+async function saveLead(fields: Record<string, string>): Promise<boolean> {
+  const url = process.env.LEADS_URL;
+  const token = process.env.LEADS_TOKEN;
+  const clinicId = process.env.LEADS_CLINIC_ID;
+  if (!url || !token || !clinicId) return false;
+  const { name, phone, message, ...custom } = fields;
+  try {
+    const res = await fetch(`${url}/leads`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+        Prefer: "return=minimal",
+      },
+      body: JSON.stringify({
+        clinic_id: clinicId,
+        source: "website_demo",
+        name,
+        phone,
+        notes: message,
+        custom,
+      }),
+    });
+    if (!res.ok) console.error("Saving demo request failed", res.status);
+    return res.ok;
+  } catch (err) {
+    console.error("Saving demo request failed", err);
+    return false;
+  }
+}
+
 export const Route = createFileRoute("/api/public/book-demo")({
   server: {
     handlers: {
@@ -65,8 +97,24 @@ export const Route = createFileRoute("/api/public/book-demo")({
           });
         }
 
+        const saved = await saveLead({
+          name,
+          phone,
+          message,
+          company,
+          email,
+          preferredDate,
+          language,
+        });
+
         const lovableKey = process.env.LOVABLE_API_KEY;
         const resendKey = process.env.RESEND_API_KEY;
+        if (saved && (!lovableKey || !resendKey)) {
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
         if (!lovableKey || !resendKey) {
           console.error("Missing email credentials");
           return new Response(JSON.stringify({ error: "Email not configured" }), {

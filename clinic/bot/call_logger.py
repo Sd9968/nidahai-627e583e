@@ -9,7 +9,10 @@ from typing import Any, Literal
 
 from loguru import logger
 from pipecat.frames.frames import (
+    CancelFrame,
+    EndFrame,
     Frame,
+    InputAudioRawFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
@@ -18,6 +21,8 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
+from call_record import CallRecord
+from language import heard_language
 from tools import get_supabase
 
 
@@ -38,10 +43,15 @@ class CallSession:
         self._language: str | None = None
         self._outcome = "completed"
         self._lock = asyncio.Lock()
+        self.record = CallRecord(twilio_call_sid)
 
     @property
     def call_id(self) -> str | None:
         return self._call_id
+
+    @property
+    def language(self) -> str | None:
+        return self._language
 
     def set_language(self, lang: str | None) -> None:
         self._language = lang
@@ -80,6 +90,10 @@ class CallSession:
             logger.error(f"CallSession: failed to create call row: {e}")
         return None
 
+    async def save_record(self) -> None:
+        """After the pipeline has stopped, so the last words are in it."""
+        await asyncio.to_thread(self.record.save, self._language, self._outcome)
+
     async def finish(self, summary: str | None = None) -> None:
         if not self._call_id or self._finished:
             return
@@ -102,10 +116,17 @@ class CallSession:
 
     async def log_turn(self, speaker: str, text: str, language: str | None = None) -> None:
         text = (text or "").strip()
-        if not text or not self._call_id:
+        if not text:
             return
         if speaker not in ("patient", "ai", "system"):
             speaker = "system"
+        if speaker == "patient":
+            heard = heard_language(text, self._language)
+            if heard != self._language:
+                self.set_language(heard)
+        self.record.said(speaker, text, language or self._language)
+        if not self._call_id:
+            return
         async with self._lock:
             self._turn += 1
             turn_number = self._turn
@@ -266,14 +287,16 @@ class CallTurnProbe(FrameProcessor):
         await super().process_frame(frame, direction)
 
         if self._mode == "user":
-            if isinstance(frame, TranscriptionFrame) and frame.text and frame.text.strip():
+            if isinstance(frame, InputAudioRawFrame):
+                self._session.record.caller_audio(frame.audio, frame.sample_rate)
+            elif isinstance(frame, TranscriptionFrame) and frame.text and frame.text.strip():
                 await self._session.log_turn("patient", frame.text)
         else:
             if isinstance(frame, LLMFullResponseStartFrame):
                 self._ai_buf = []
             elif isinstance(frame, LLMTextFrame) and frame.text:
                 self._ai_buf.append(frame.text)
-            elif isinstance(frame, LLMFullResponseEndFrame):
+            elif isinstance(frame, (LLMFullResponseEndFrame, EndFrame, CancelFrame)):
                 text = "".join(self._ai_buf).strip()
                 self._ai_buf = []
                 if text:

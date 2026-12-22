@@ -55,7 +55,7 @@ services:
     restart: unless-stopped
     depends_on: [gateway, rest]
     env_file: bot.env
-    volumes: ["./src/clinic/bot:/app:ro"]
+    volumes: ["./src/clinic/bot:/app:ro", "./calls:/calls"]
     ports: ["127.0.0.1:7860:7860"]
   web:
     image: node:22-alpine
@@ -63,6 +63,7 @@ services:
     working_dir: /app
     command: node server/index.mjs
     environment: { PORT: "3000", HOST: 0.0.0.0, NODE_ENV: production }
+    env_file: web.env
     volumes: ["./web:/app:ro"]
     ports: ["127.0.0.1:3000:3000"]
 volumes:

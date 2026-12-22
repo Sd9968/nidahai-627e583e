@@ -30,7 +30,7 @@ export async function openVoiceStream(opts: {
 }): Promise<VoiceStream> {
   const { url, language, mic, audio, onLive, onEnd } = opts;
   await audio.resume();
-  await audio.audioWorklet.addModule("/vendor/voice-audio.js");
+  await audio.audioWorklet.addModule("/vendor/voice-audio.js?v=3");
 
   const sid = `web-hd-${crypto.randomUUID()}`;
   const ws = new WebSocket(url);
@@ -64,6 +64,9 @@ export async function openVoiceStream(opts: {
   };
   player.port.onmessage = (e: MessageEvent<string>) => {
     if (e.data === "drained") finish("ended");
+    // Tells the call record that the network was too slow for a moment.
+    if (e.data === "stall" && ws.readyState === WebSocket.OPEN)
+      ws.send(JSON.stringify({ event: "stall", streamSid: sid }));
   };
 
   ws.onopen = () => {

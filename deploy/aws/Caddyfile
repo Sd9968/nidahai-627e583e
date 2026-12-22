@@ -1,20 +1,59 @@
 # Public entry point. Only the website and its call socket are exposed.
-YOUR_DOMAIN {
-	encode zstd gzip
-	header X-Robots-Tag "noindex, nofollow"
+{
+	# Certificates are fetched on the first visit after a name points here.
+	on_demand_tls {
+		ask http://127.0.0.1:5555/
+	}
+}
 
+http://127.0.0.1:5555 {
+	bind 127.0.0.1
+	@ours query domain=YOUR_DOMAIN domain=www.YOUR_DOMAIN
+	respond @ours 200
+	respond 403
+}
+
+(app) {
+	encode zstd gzip
 	# Calls are accepted only from pages on this same site.
 	@call {
 		path /ws
 		header Origin https://{host}
 	}
 	handle @call {
-		reverse_proxy 127.0.0.1:7860
+		reverse_proxy 127.0.0.1:7860 {
+			header_up X-Call-Route web
+		}
+	}
+	# Twilio has no page origin; the bot checks each of these calls with Twilio.
+	handle /twilio-ws {
+		rewrite * /ws
+		reverse_proxy 127.0.0.1:7860 {
+			header_up X-Call-Route phone
+		}
 	}
 	handle /ws {
 		respond 403
 	}
+	# The short link in booking texts. Put the clinic's exact Google Maps link here.
+	handle /map {
+		redir "https://www.google.com/maps/search/?api=1&query=King+Fahd+Road+Riyadh" 302
+	}
 	handle {
 		reverse_proxy 127.0.0.1:3000
 	}
+}
+
+YOUR_DOMAIN {
+	tls {
+		on_demand
+	}
+	import app
+}
+
+www.YOUR_DOMAIN {
+	tls {
+		on_demand
+	}
+	redir https://YOUR_DOMAIN{uri} permanent
 }

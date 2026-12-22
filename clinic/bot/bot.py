@@ -17,6 +17,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -32,6 +33,7 @@ from pipecat.frames.frames import (
     AudioRawFrame,
     InputAudioRawFrame,
     LLMRunFrame,
+    InterruptionFrame,
     OutputAudioRawFrame,
     TTSSpeakFrame,
 )
@@ -44,11 +46,12 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregatorParams,
 )
 from pipecat.runner.types import RunnerArguments
-from pipecat.runner.utils import create_transport
+from pipecat.runner.utils import create_transport, parse_telephony_websocket
 from pipecat.serializers import twilio as twilio_serializer
 from pipecat.serializers.twilio import TwilioFrameSerializer
 from pipecat.services.tts_service import TextAggregationMode
 from pipecat.transports.base_transport import BaseTransport, TransportParams
+from pipecat.transports.websocket import fastapi as fastapi_ws
 from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
 
 # Load this service's configuration before modules read environment settings.
@@ -62,6 +65,7 @@ from instructions import PRODUCT, WELCOME, build_greeting, build_system_prompt
 from greeting_audio import RATE, load_greeting
 from gemini_voice import build_gemini, gemini_enabled
 from language_gate import CallState, LanguageGate
+from messaging import call_is_live
 from safety import SafetyProcessor
 from stt_router import build_stt
 from tools import clinic_facts, register_tools
@@ -172,10 +176,20 @@ async def run_gemini_bot(transport, runner_args, chosen_lang, from_number, call_
             f"greet or repeat the recording notice:\n{WELCOME[lang]}"
         )
     llm = build_gemini(instruction, chosen_lang, greet_live=not clip)
-    tools = register_tools(llm, clinic_id=CLINIC_ID, caller_number=from_number, call_sid=call_sid)
     call_session = CallSession(
         clinic_id=CLINIC_ID, twilio_call_sid=call_sid, from_number=from_number
     )
+    tools = register_tools(
+        llm,
+        clinic_id=CLINIC_ID,
+        caller_number=from_number,
+        call_sid=call_sid,
+        call=call_session,
+    )
+    llm.record = call_session.record
+    output = transport.output()
+    if isinstance(output, _SendAheadOutput):
+        output.record = output.serializer.record = call_session.record
     opening = (
         "[Call connected. The caller has not spoken yet. Open the call yourself by saying exactly "
         "the following, word for word, including the notice that the call may be recorded, then "
@@ -227,6 +241,7 @@ async def run_gemini_bot(transport, runner_args, chosen_lang, from_number, call_
         await PipelineRunner(handle_sigint=getattr(runner_args, "handle_sigint", True)).run(task)
     finally:
         await call_session.finish()  # also when the bot hangs up first
+        await call_session.save_record()
 
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
@@ -377,11 +392,13 @@ class _WebAwareTwilioSerializer(TwilioFrameSerializer):
     """Browser calls use the same audio protocol but have no Twilio call to hang up."""
 
     def __init__(self, stream_sid, call_sid=None, account_sid=None, auth_token=None, **kwargs):
-        if (call_sid or "").startswith("web-"):
+        # Without the account token Twilio ends the call itself when the stream closes.
+        if (call_sid or "").startswith("web-") or not auth_token:
             kwargs["params"] = TwilioFrameSerializer.InputParams(auto_hang_up=False)
         super().__init__(stream_sid, call_sid, account_sid, auth_token, **kwargs)
         # The website sends and plays 16-bit PCM instead of 8 kHz phone audio.
         self._hd = (call_sid or "").startswith(HD_PREFIX)
+        self.record = None
 
     async def serialize(self, frame):
         if not (self._hd and isinstance(frame, AudioRawFrame)):
@@ -396,6 +413,10 @@ class _WebAwareTwilioSerializer(TwilioFrameSerializer):
 
     async def deserialize(self, data):
         message = json.loads(data) if self._hd else {}
+        if message.get("event") == "stall":  # the browser ran out of speech to play
+            if self.record:
+                self.record.add("problem", text="The voice paused: the internet was too slow")
+            return None
         if message.get("event") != "media":
             return await super().deserialize(data)
         pcm = await self._input_resampler.resample(
@@ -409,8 +430,79 @@ class _WebAwareTwilioSerializer(TwilioFrameSerializer):
 # create_transport looks this class up by name when each call connects.
 twilio_serializer.TwilioFrameSerializer = _WebAwareTwilioSerializer
 
+# How far ahead of playback speech is sent. Sending in exact real time leaves the
+# caller nothing to play when the network stalls, which sounds like a broken voice.
+SEND_AHEAD_SECS = 1.0
+
+
+class _SendAheadOutput(fastapi_ws.FastAPIWebsocketOutputTransport):
+    """`_next_send_time` holds when the audio sent so far will finish playing."""
+
+    record = None  # the call's CallRecord, when one is kept
+
+    @property
+    def serializer(self):
+        return self._params.serializer
+
+    async def write_audio_frame(self, frame):
+        if self.record:
+            plays_at = max(self._next_send_time, time.monotonic())
+            self.record.bot_audio(frame.audio, self.sample_rate, plays_at)
+        return await super().write_audio_frame(frame)
+
+    async def process_frame(self, frame, direction):
+        if (
+            self.record
+            and isinstance(frame, InterruptionFrame)
+            and self._next_send_time > time.monotonic()
+        ):
+            self.record.bot_cut_off()
+        await super().process_frame(frame, direction)
+
+    async def _write_audio_sleep(self):
+        now = time.monotonic()
+        self._next_send_time = max(self._next_send_time, now) + self._send_interval
+        await asyncio.sleep(max(0, self._next_send_time - now - SEND_AHEAD_SECS))
+
+    async def stop(self, frame):
+        # Let the caller hear the end of the goodbye before the line closes.
+        await asyncio.sleep(max(0, self._next_send_time - time.monotonic()))
+        await super().stop(frame)
+
+
+fastapi_ws.FastAPIWebsocketOutputTransport = _SendAheadOutput
+
+
+async def _call_allowed(runner_args: RunnerArguments) -> bool:
+    """Calls through Twilio's public path must be live calls in our own account.
+
+    Caddy sets x-call-route itself, so a caller cannot choose it.
+    """
+    websocket = getattr(runner_args, "websocket", None)
+    route = websocket.headers.get("x-call-route") if websocket else None
+    if route is None:  # reached directly on this machine
+        return True
+    try:
+        _, data = await asyncio.wait_for(parse_telephony_websocket(websocket), 10)
+        sid = data.get("call_id") or ""
+        if route == "web":
+            allowed = sid.startswith("web-")
+        else:
+            allowed = bool(re.fullmatch(r"CA[0-9a-f]{32}", sid)) and await asyncio.wait_for(
+                asyncio.to_thread(call_is_live, sid), 8
+            )
+    except Exception as e:
+        logger.warning(f"Could not check a {route} call: {type(e).__name__}")
+        allowed = False
+    if not allowed:
+        logger.warning(f"Refused a {route} call that could not be verified")
+        await websocket.close(code=1008)
+    return allowed
+
 
 async def bot(runner_args: RunnerArguments):
+    if not await _call_allowed(runner_args):
+        return
     vad = _vad()
     transport_params = {
         "twilio": lambda: FastAPIWebsocketParams(

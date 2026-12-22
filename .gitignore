@@ -47,3 +47,6 @@ __pycache__/
 # AWS server secrets
 deploy/aws/.env
 bot.env
+web.env
+calls/
+call-records/

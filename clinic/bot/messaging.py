@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -71,6 +73,12 @@ def _twilio_client():
     return Client(key, secret, sid) if key and secret else Client(sid, tok)
 
 
+def call_is_live(call_sid: str) -> bool:
+    """Whether Twilio has this call in our account right now. Blocking."""
+    client = _twilio_client()
+    return bool(client) and client.calls(call_sid).fetch().status in ("ringing", "in-progress")
+
+
 def resolve_caller_number(from_number: str | None, call_sid: str | None) -> str | None:
     """The number the patient is calling from.
 
@@ -89,8 +97,10 @@ def resolve_caller_number(from_number: str | None, call_sid: str | None) -> str 
         call = client.calls(call_sid).fetch()
         # twilio-python exposes the caller ID as `_from` / `from_formatted`.
         num = getattr(call, "from_formatted", None) or getattr(call, "_from", None)
+        if (num or "").startswith("client:"):  # a browser call has no phone number
+            return None
         if num:
-            logger.info(f"Resolved caller number {num} for call {call_sid}")
+            logger.info(f"Resolved caller number for call {call_sid}")
         return num
     except Exception as e:
         logger.warning(f"Could not resolve caller number for {call_sid}: {e}")
@@ -111,22 +121,67 @@ def format_when(scheduled_at: str | None) -> str:
         return str(scheduled_at)
 
 
-def sms_body(patient_name, when, doctor_name, booking_ref=None, patient_ref=None) -> str:
-    """Plain characters only: one emoji or curly quote would double the cost of the text."""
-    lines = [
-        CLINIC_NAME_EN,
-        "Appointment confirmed",
-        "",
-        f"Name: {patient_name}",
-        f"When: {when} (Riyadh time)",
-        f"Doctor: {doctor_name or 'Clinic doctor'}",
-    ]
-    if booking_ref:
-        lines.append(f"Booking ID: {booking_ref}")
-    if patient_ref:
-        lines.append(f"Patient ID: {patient_ref}")
-    lines += ["", "Please bring:", "- Valid ID (tourists: passport)", "- Insurance card"]
-    return "\n".join(lines)
+SMS_LIMIT = 160  # characters in one text; a longer one is charged as two
+
+
+def _plain(text: str | None) -> str:
+    """Without accents, or "" for another alphabet: one such letter cuts the limit to 70."""
+    text = unicodedata.normalize("NFKD", " ".join((text or "").split()))
+    text = "".join(c for c in text if not unicodedata.combining(c)).replace("\u2019", "'")
+    return text if re.fullmatch(r"[A-Za-z0-9 .,'()/-]*", text) else ""
+
+
+def sms_body(patient_name, scheduled_at, doctor_name, booking_ref=None) -> str:
+    """The booking confirmation, always short and plain enough to be charged as one text."""
+    when = "your selected time"
+    if scheduled_at:
+        dt, zone = datetime.fromisoformat(scheduled_at), ZoneInfo(CLINIC_TZ)
+        dt = dt.astimezone(zone) if dt.tzinfo else dt.replace(tzinfo=zone)
+        when = dt.strftime("%a %-d %b, %-I:%M %p")
+    top = "NidahAI Clinic: booked"
+    end = [f"ID {booking_ref}"] if booking_ref else []
+    end.append("Bring ID and insurance card")
+    if link := os.getenv("CLINIC_MAP_URL"):
+        end.append(f"Map: {link}")
+    room = SMS_LIMIT - len("\n".join([top, when, *end]))
+    doctor = _plain(doctor_name)[: min(40, max(0, room - 1))].strip()
+    room -= len(doctor) + 1 if doctor else 0
+    name = _plain(patient_name)[: max(0, room - 1)].strip()
+    return "\n".join(x for x in [top, name, when, doctor, *end] if x)
+
+
+def _send_sms(to: str, body: str) -> str:
+    """Send one text and return who carried it. Blocking.
+
+    With SMS_VIA_AWS on, AWS goes first in the countries where we own a sender name,
+    and Twilio takes over when AWS refuses. Elsewhere it is always Twilio: AWS accepts
+    a text without a sender name, but it may never arrive.
+    """
+    import phonenumbers
+
+    country = phonenumbers.region_code_for_number(phonenumbers.parse(to))
+    ours = os.getenv("SMS_AWS_COUNTRIES", "").replace(" ", "").split(",")
+    if os.getenv("SMS_VIA_AWS", "false").lower() in ("1", "true", "yes") and country in ours:
+        try:
+            import boto3
+            from botocore.config import Config
+
+            sms = boto3.client(
+                "pinpoint-sms-voice-v2",
+                region_name=os.getenv("AWS_REGION", "ap-south-1"),
+                config=Config(connect_timeout=2, read_timeout=5, retries={"total_max_attempts": 1}),
+            )
+            sms.send_text_message(
+                DestinationPhoneNumber=to,
+                OriginationIdentity=os.getenv("SMS_AWS_SENDER", "NIDAHAI"),
+                MessageBody=body,
+                MessageType="TRANSACTIONAL",
+            )
+            return "AWS"
+        except Exception as e:
+            logger.warning(f"AWS did not take the text, using Twilio: {type(e).__name__}")
+    _twilio_client().messages.create(from_=os.getenv("TWILIO_PHONE_NUMBER"), to=to, body=body)
+    return "Twilio"
 
 
 async def send_booking_confirmation(
@@ -136,18 +191,19 @@ async def send_booking_confirmation(
     doctor_name: str | None,
     booking_ref: str | None = None,
     patient_ref: str | None = None,
-) -> None:
+) -> bool | None:
+    """True when sent, False when it failed, None when confirmations are off."""
     sms = sms_enabled()
     if not sms and not whatsapp_enabled():
         logger.info("Booking confirmations disabled/unconfigured; skipping send")
         return
     phone = _norm_phone(phone)
     if not phone:
-        return
+        return False
     client = _twilio_client()
     if not client:
         logger.warning("WhatsApp: Twilio credentials missing; cannot send")
-        return
+        return False
     wa_from = os.getenv("TWILIO_WHATSAPP_FROM")
     ids = ""
     if booking_ref:
@@ -165,16 +221,21 @@ async def send_booking_confirmation(
         f"Reply CANCEL to cancel the appointment."
     )
 
-    if sms:
-        wa_from = os.getenv("TWILIO_PHONE_NUMBER")
-        body = sms_body(patient_name, format_when(scheduled_at), doctor_name, booking_ref, patient_ref)
-    to = phone if sms else f"whatsapp:{phone}"
     kind = "SMS" if sms else "WhatsApp"
     try:
-        msg = await asyncio.to_thread(client.messages.create, from_=wa_from, to=to, body=body)
+        if sms:
+            body = sms_body(patient_name, scheduled_at, doctor_name, booking_ref)
+            carrier = await asyncio.to_thread(_send_sms, phone, body)
+            logger.info(f"SMS confirmation sent to ...{phone[-4:]} by {carrier}")
+            return True
+        msg = await asyncio.to_thread(
+            client.messages.create, from_=wa_from, to=f"whatsapp:{phone}", body=body
+        )
         logger.info(f"{kind} confirmation sent to ...{phone[-4:]} sid={msg.sid}")
+        return True
     except Exception as e:
         logger.warning(f"{kind} send failed: {e}")
+        return False
 
 
 WHATSAPP_SYSTEM = (
