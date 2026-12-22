@@ -94,6 +94,44 @@ def resolve_patient_id(sb, clinic_id: str, value: str | None, phone: str | None)
     return found[0]["id"]
 
 
+def same_person(a: str | None, b: str | None) -> bool:
+    """Whether two spoken names fit one person: "Saad" and "Syed Saad" do,
+    "Syed Saad" and "Syed Musharraf" do not. Spelling may differ a little."""
+    from difflib import SequenceMatcher
+
+    short, long = sorted(((a or "").lower().split(), (b or "").lower().split()), key=len)
+    return bool(short) and all(
+        any(SequenceMatcher(None, w, other).ratio() >= 0.75 for other in long) for w in short
+    )
+
+
+def patient_for_booking(
+    sb, clinic_id: str, patient_id: str | None, phone: str | None, name: str | None
+) -> str | None:
+    """The record for this person, or None when a new one is needed.
+
+    Families share a phone, so a matching number alone must not put a booking
+    under somebody else's name.
+    """
+    if not name:
+        return patient_id
+    query = sb.table("patients").select("id,name")
+    if phone:
+        query = query.eq("phone_primary", phone)
+    elif patient_id:
+        query = query.eq("id", patient_id)
+    else:
+        return None
+    found = _clinic_filter(query, clinic_id).order("created_at", desc=True).execute().data or []
+    matches = [p["id"] for p in found if same_person(p["name"], name)]
+    if patient_id in matches:
+        return patient_id
+    if matches:
+        return matches[0]
+    # Without a phone a new record could never be reached, so keep the one they gave.
+    return None if phone else patient_id
+
+
 def never_silent(handler, call=None):
     """A failed tool must still answer the model, or the caller hears dead air.
 
@@ -568,6 +606,9 @@ def register_tools(
                 }
             )
             return
+        patient_id = patient_for_booking(
+            sb, clinic_id, patient_id, patient_phone, args.get("patient_name")
+        )
 
         if not patient_id:
             insert = {
