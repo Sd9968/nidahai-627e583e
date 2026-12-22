@@ -1,14 +1,10 @@
 import { Mic, MicOff, Phone, PhoneOff, Volume2, Loader2 } from "lucide-react";
-import { useIsMobile } from "@/hooks/use-mobile";
 import { useLocale } from "@/lib/i18n";
-import { formatDuration, useTwilioCall } from "@/lib/twilio-call";
-
-const DEMO_TEL = "+16206708352";
+import { formatDuration, useVoiceCall } from "@/lib/voice-call";
 
 export function PhoneMockup() {
-  const { t } = useLocale();
-  const isMobile = useIsMobile();
-  const { status, error, isMuted, duration, start, hangup, toggleMute } = useTwilioCall();
+  const { t, locale } = useLocale();
+  const { status, error, isMuted, duration, start, hangup, toggleMute } = useVoiceCall(locale);
 
   const isConnecting = status === "connecting" || status === "ringing";
   const isLive = status === "in-call";
@@ -135,35 +131,16 @@ export function PhoneMockup() {
 
       {/* CTA + fallback below the phone */}
       <div className="mt-6 flex flex-col items-center gap-2">
-        {isIdle && isMobile && (
-          <a
-            href={`tel:${DEMO_TEL}`}
-            className="inline-flex items-center gap-2 rounded-full bg-ink text-paper px-5 py-2.5 text-sm font-medium hover:bg-pop transition-colors"
-          >
-            <Phone size={16} />
-            {t("phone.callcta")}
-          </a>
-        )}
         {isIdle && (
           <button
             type="button"
             onClick={start}
-            className={
-              isMobile
-                ? "text-[11px] uppercase tracking-[0.18em] font-mono text-ink/55 hover:text-pop transition-colors"
-                : "inline-flex items-center gap-2 rounded-full bg-ink text-paper px-5 py-2.5 text-sm font-medium hover:bg-pop transition-colors"
-            }
+            className="inline-flex items-center gap-2 rounded-full bg-ink text-paper px-5 py-2.5 text-sm font-medium hover:bg-pop transition-colors"
           >
-            {!isMobile && <Phone size={16} />}
-            {isMobile ? t("phone.browser") : t("phone.callcta")}
+            <Phone size={16} />
+            {t("phone.callcta")}
           </button>
         )}
-        <a
-          href={`tel:${DEMO_TEL}`}
-          className="text-[11px] uppercase tracking-[0.18em] font-mono text-ink/55 hover:text-pop transition-colors"
-        >
-          {t("phone.dial")} +1 620 670 8352
-        </a>
         {error && (
           <p className="text-[11px] text-red-600 font-mono text-center max-w-[280px]" role="alert">
             {error === "mic_blocked"

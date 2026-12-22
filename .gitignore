@@ -43,3 +43,7 @@ __pycache__/
 *.tsbuildinfo
 .supabase_db_password
 .supabase_admin_id
+
+# AWS server secrets
+deploy/aws/.env
+bot.env

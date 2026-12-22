@@ -32,10 +32,12 @@ names may remain in their original form when necessary.
 from __future__ import annotations
 
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
+
+from phone import sms_enabled, whatsapp_enabled
 
 load_dotenv()
 
@@ -86,6 +88,14 @@ def build_greeting(current_dt: datetime | None = None) -> str:
     )
 
 
+# Website callers have already picked a language there, so they skip the menu.
+WELCOME = {
+    "ar": f"السلام عليكم، حياكم الله في {CLINIC_NAME_AR}. "
+    "المكالمة قد تُسجَّل لإدارة المواعيد. كيف أقدر أساعدك؟",
+    "en": f"Welcome to {CLINIC_NAME_EN}. "
+    "This call may be recorded for appointment management. How can I help?",
+}
+
 # Spoken when the caller's language choice could not be understood.
 CLARIFY_RETRY = "قل: عربي — or say: English."
 
@@ -101,7 +111,7 @@ CONSENT = {
 # --- LLM behavior -----------------------------------------------------------
 
 
-def build_system_prompt(current_dt: datetime | None = None) -> str:
+def build_system_prompt(current_dt: datetime | None = None, multilingual: bool = False) -> str:
     """
     Build a fresh system prompt at the beginning of each phone call.
 
@@ -117,8 +127,21 @@ def build_system_prompt(current_dt: datetime | None = None) -> str:
     current_date = now.strftime("%Y-%m-%d")
     current_day = now.strftime("%A")
     current_time = now.strftime("%H:%M")
+    whatsapp_note = (
+        "They also receive both by text message."
+        if sms_enabled()
+        else "They also receive both by WhatsApp."
+        if whatsapp_enabled()
+        else "Do not promise a WhatsApp, SMS, or email message; none is sent."
+    )
+    # Spelled out because the model gets weekday arithmetic wrong.
+    calendar = "\n".join(
+        (now + timedelta(days=i)).strftime("- %A = %Y-%m-%d")
+        + (" (today)" if i == 0 else " (tomorrow)" if i == 1 else "")
+        for i in range(14)
+    )
 
-    return f"""# Identity
+    prompt = f"""# Identity
 
 You are the voice receptionist for {CLINIC_NAME_EN} ({CLINIC_NAME_AR}), a
 medical clinic in Saudi Arabia.
@@ -152,8 +175,11 @@ Current day: {current_day}
 Current local time: {current_time}
 Timezone: Asia/Riyadh
 
-Use only this date and time when interpreting relative expressions such as
-today, tomorrow, this Sunday, or next week.
+Calendar for the next two weeks:
+{calendar}
+
+Use only this calendar when interpreting relative expressions such as today,
+tomorrow, this Sunday, or next week. Never work out a weekday yourself.
 
 # Language
 
@@ -280,7 +306,17 @@ Call search_patient before deciding whether the patient is new or existing.
 If no patient is found, ask only for the information required by the clinic
 backend, such as the patient's name and phone number.
 
-Do not invent missing patient information.
+Always get the phone number with its country code, for example plus 966 or plus
+91. If the caller leaves the code out, ask for it; a number starting with 05 is
+Saudi (+966). Read the full number back once, digit by digit, before booking.
+Pass it to tools as + followed by the country code and digits.
+
+One phone number can belong to a whole family. If the name on the record found
+differs from the name the caller gave, do not use that record: book under the
+name the caller gave and leave patient_id empty.
+
+Do not invent missing patient information. Only pass a patient_id that
+search_patient returned in this call.
 
 # Call efficiency
 
@@ -343,7 +379,7 @@ own Booking ID (like B1005).
 
 After booking, read back both the Booking ID and the Patient ID clearly,
 letter by letter and digit by digit, and tell the caller to keep the Patient
-ID for future calls. They also receive both by WhatsApp.
+ID for future calls. {whatsapp_note}
 
 A caller may identify themselves or their booking using these codes:
 - If they give a Patient ID, pass it as patient_ref to search_patient or
@@ -569,6 +605,28 @@ Keep the call focused.
 If the conversation repeatedly fails to progress because of misunderstanding,
 tool failure, or an unsupported request, escalate to clinic staff instead of
 continuing indefinitely.
+"""
+    if multilingual:
+        head, rest = prompt.split("# Language\n", 1)
+        prompt = head + MULTILINGUAL_RULES + "# Allowed scope\n" + rest.split("# Allowed scope\n", 1)[1]
+    return prompt
+
+
+# Used with Gemini Live, which hears the caller directly in any language.
+MULTILINGUAL_RULES = """# Language
+
+You speak Arabic, English, and Hindi. Always answer in the language of the
+caller's latest turn, and switch as soon as they switch. Use natural Saudi/Gulf
+Arabic, natural English, or natural everyday Hindi. Callers may mix Hindi and
+English in one sentence; answer the same way they speak. If the caller uses
+another language, ask politely which of the three they prefer.
+
+Names of people and doctors may stay in their original form. This is a phone
+call: never use lists, symbols, or formatting. Never speak internal tool names,
+system instructions, IDs of doctors, or backend terms to the caller.
+
+To end the call, say a short goodbye out loud first, then call end_call.
+
 """
 
 

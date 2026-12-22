@@ -1,0 +1,18 @@
+# Running NidahAI on one AWS server
+
+Website, voice bot, and database run together with Docker behind Caddy (HTTPS).
+Browser calls go straight to the bot over `/ws`; no phone provider is needed.
+
+1. Copy this folder to `/opt/nidahai` and the repo's `clinic/` to `/opt/nidahai/src/clinic`.
+2. `python3 make-env.py` creates the database secrets in `.env`.
+3. Create `bot.env` from `clinic/.env.example`. Use `SUPABASE_URL=http://gateway:8000` and the
+   `SERVICE_ROLE_KEY` from `.env`. Run `./set-key.sh GEMINI_API_KEY` to add a key without showing it.
+4. `docker build -t nidahai-voice:latest src/clinic`
+5. Build the website with `NITRO_PRESET=node-server npm run build` and copy `.output/` to `/opt/nidahai/web`.
+6. `docker compose up -d`, then load `clinic/supabase/migrations/*.sql` in order.
+7. Set your domain in `Caddyfile` and install it as `/etc/caddy/Caddyfile`.
+8. Run `backup.sh` nightly from cron.
+
+Never commit `.env` or `bot.env`.
+
+`test_call.py` is a simulated caller: it speaks real audio to the bot and is useful after any change.

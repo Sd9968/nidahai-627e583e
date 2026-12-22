@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 from loguru import logger
 
 from instructions import CLINIC_NAME_EN
+from phone import parse_phone, sms_enabled, whatsapp_enabled
 from tools import clean_phone, get_supabase, phone_tail
 
 CLINIC_TZ = os.getenv("CLINIC_TZ", "Asia/Riyadh")
@@ -50,17 +51,12 @@ def _norm_phone(raw: str | None) -> str | None:
     """
     if not raw:
         return None
-    return clean_phone(raw.replace("whatsapp:", ""))
+    raw = raw.replace("whatsapp:", "")
+    return parse_phone(raw) or clean_phone(raw)
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def whatsapp_enabled() -> bool:
-    return os.getenv("WHATSAPP_CONFIRMATIONS", "true").lower() in ("1", "true", "yes") and bool(
-        os.getenv("TWILIO_WHATSAPP_FROM")
-    )
 
 
 def _twilio_client():
@@ -121,8 +117,9 @@ async def send_booking_confirmation(
     booking_ref: str | None = None,
     patient_ref: str | None = None,
 ) -> None:
-    if not whatsapp_enabled():
-        logger.info("WhatsApp confirmations disabled/unconfigured; skipping send")
+    sms = sms_enabled()
+    if not sms and not whatsapp_enabled():
+        logger.info("Booking confirmations disabled/unconfigured; skipping send")
         return
     phone = _norm_phone(phone)
     if not phone:
@@ -148,14 +145,21 @@ async def send_booking_confirmation(
         f"Reply CANCEL to cancel the appointment."
     )
 
-    def _send():
-        return client.messages.create(from_=wa_from, to=f"whatsapp:{phone}", body=body)
-
+    if sms:
+        wa_from = os.getenv("TWILIO_PHONE_NUMBER")
+        body = (
+            f"{CLINIC_NAME_EN}: appointment confirmed for {patient_name}. "
+            f"{format_when(scheduled_at)} (Riyadh time) with {doctor_name or 'the clinic'}."
+            + (f" Booking ID {booking_ref}." if booking_ref else "")
+            + (f" Patient ID {patient_ref}." if patient_ref else "")
+        )
+    to = phone if sms else f"whatsapp:{phone}"
+    kind = "SMS" if sms else "WhatsApp"
     try:
-        msg = await asyncio.to_thread(_send)
-        logger.info(f"WhatsApp confirmation sent to {phone} sid={msg.sid}")
+        msg = await asyncio.to_thread(client.messages.create, from_=wa_from, to=to, body=body)
+        logger.info(f"{kind} confirmation sent to ...{phone[-4:]} sid={msg.sid}")
     except Exception as e:
-        logger.warning(f"WhatsApp send failed: {e}")
+        logger.warning(f"{kind} send failed: {e}")
 
 
 WHATSAPP_SYSTEM = (

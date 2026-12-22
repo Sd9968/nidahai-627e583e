@@ -13,6 +13,7 @@ and streaming TTS (Cartesia/Aura) — see LATENCY_MODE env and README.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -23,7 +24,7 @@ from dotenv import load_dotenv
 from loguru import logger
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams
-from pipecat.frames.frames import TTSSpeakFrame
+from pipecat.frames.frames import LLMRunFrame, TTSSpeakFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.task import PipelineParams, PipelineTask
@@ -34,6 +35,8 @@ from pipecat.processors.aggregators.llm_response_universal import (
 )
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
+from pipecat.serializers import twilio as twilio_serializer
+from pipecat.serializers.twilio import TwilioFrameSerializer
 from pipecat.services.tts_service import TextAggregationMode
 from pipecat.transports.base_transport import BaseTransport, TransportParams
 from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
@@ -45,11 +48,12 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
 from call_logger import CallSession, CallTurnProbe
-from instructions import PRODUCT, build_greeting, build_system_prompt
+from instructions import PRODUCT, WELCOME, build_greeting, build_system_prompt
+from gemini_voice import build_gemini, gemini_enabled
 from language_gate import CallState, LanguageGate
 from safety import SafetyProcessor
 from stt_router import build_stt
-from tools import register_tools
+from tools import doctor_roster, register_tools
 from tts_router import build_tts
 
 
@@ -68,7 +72,9 @@ def _build_llm():
         else "global.anthropic.claude-sonnet-4-6"
     )
     model = os.getenv("BEDROCK_MODEL_ID", default_model)
-    max_tokens = int(os.getenv("LLM_MAX_TOKENS", "80" if LATENCY_MODE == "fast" else "200"))
+    # Must leave room for a tool call after the spoken sentence: at 80 the call was
+    # cut off, so the bot said "let me check" and never did. The prompt keeps it brief.
+    max_tokens = int(os.getenv("LLM_MAX_TOKENS", "400"))
     temperature = float(os.getenv("LLM_TEMPERATURE", "0.2"))
 
     if use_bedrock:
@@ -118,6 +124,61 @@ def _vad() -> SileroVADAnalyzer:
     return SileroVADAnalyzer(params=VADParams(start_secs=start, stop_secs=stop))
 
 
+async def _load_roster() -> str:
+    try:
+        return await asyncio.to_thread(doctor_roster, CLINIC_ID)
+    except Exception as exc:  # the lookup tools still work without it
+        logger.warning(f"Could not load the doctor list: {exc}")
+        return ""
+
+
+async def run_gemini_bot(transport, runner_args, chosen_lang, from_number, call_sid):
+    """Speech-to-speech call: Gemini replaces the STT, LLM, and TTS stages."""
+    llm = build_gemini(
+        build_system_prompt(multilingual=True) + await _load_roster(), chosen_lang
+    )
+    tools = register_tools(llm, clinic_id=CLINIC_ID, caller_number=from_number, call_sid=call_sid)
+    call_session = CallSession(
+        clinic_id=CLINIC_ID, twilio_call_sid=call_sid, from_number=from_number
+    )
+    opening = (
+        "[Call connected. The caller has not spoken yet. Open the call yourself by saying exactly "
+        "the following, word for word, including the notice that the call may be recorded, then "
+        f"stop and listen.]\n{WELCOME[chosen_lang or 'en']}"
+    )
+    context = LLMContext(messages=[{"role": "user", "content": opening}], tools=tools)
+    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
+    task = PipelineTask(
+        Pipeline(
+            [
+                transport.input(),
+                user_aggregator,
+                # Gemini sends caller transcripts upstream and the aggregator consumes them.
+                CallTurnProbe(call_session, mode="user"),
+                llm,
+                CallTurnProbe(call_session, mode="ai"),
+                transport.output(),
+                assistant_aggregator,
+            ]
+        ),
+        params=PipelineParams(
+            audio_in_sample_rate=8000, audio_out_sample_rate=8000, enable_metrics=True
+        ),
+    )
+
+    @transport.event_handler("on_client_connected")
+    async def on_client_connected(transport, client):
+        await call_session.start()
+        await task.queue_frames([LLMRunFrame()])
+
+    @transport.event_handler("on_client_disconnected")
+    async def on_client_disconnected(transport, client):
+        await call_session.finish()
+        await task.cancel()
+
+    await PipelineRunner(handle_sigint=getattr(runner_args, "handle_sigint", True)).run(task)
+
+
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     logger.info(f"Starting {PRODUCT} bot (clinic={CLINIC_ID or 'unset'} latency={LATENCY_MODE})")
 
@@ -128,7 +189,16 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     from_number = getattr(call_data, "from_number", None) if call_data else None
     logger.info(f"Call context: sid={twilio_sid} from={from_number or '(resolve via Twilio)'}")
 
-    stt = build_stt()
+    # Set by the website from its own language switch; phone callers have none.
+    chosen_lang = (getattr(call_data, "body", None) or {}).get("language")
+    if chosen_lang not in ("ar", "en"):
+        chosen_lang = None
+
+    if gemini_enabled():
+        await run_gemini_bot(transport, runner_args, chosen_lang, from_number, twilio_sid)
+        return
+
+    stt = build_stt(chosen_lang)
     llm = _build_llm()
     # SENTENCE mode: buffer a full sentence, then synthesize it in one Polly call.
     # Polly is a batch synthesizer, so TOKEN mode calls it per word and the speech
@@ -147,10 +217,10 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     # STT starts here to hear the language choice, then the gate re-points it at
     # whatever the caller picks (Transcribe accepts ar-AE at Twilio's 8 kHz).
-    default_lang = os.getenv("STT_DEFAULT_LANG", "en").lower().strip()
+    default_lang = chosen_lang or os.getenv("STT_DEFAULT_LANG", "en").lower().strip()
     if default_lang not in ("ar", "en"):
         default_lang = "en"
-    call_state = CallState()
+    call_state = CallState(language=chosen_lang, selected=chosen_lang is not None)
     language_gate = LanguageGate(state=call_state, stt=stt, initial_lang=default_lang)
 
     call_session = CallSession(
@@ -161,11 +231,13 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     user_probe = CallTurnProbe(call_session, mode="user")
     ai_probe = CallTurnProbe(call_session, mode="ai")
 
+    roster = await _load_roster()
+
     # Built per call so the date, time and time-of-day greeting are current.
     # default_lang is what STT is listening in — the prompt and greeting must
     # use the same language or the bot invites speech it cannot recognise.
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": build_system_prompt()},
+        {"role": "system", "content": build_system_prompt() + roster},
     ]
     context = LLMContext(messages=messages, tools=tools)
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
@@ -204,7 +276,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         await call_session.start()
         # One short line in the STT's language: greet, name the clinic, disclose
         # recording, invite the caller to talk. No language menu.
-        await task.queue_frames([TTSSpeakFrame(text=build_greeting())])
+        await task.queue_frames([TTSSpeakFrame(text=WELCOME[chosen_lang] if chosen_lang else build_greeting())])
 
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(transport, client):
@@ -244,6 +316,19 @@ try:
     logger.info("Registered inbound WhatsApp webhook at POST /whatsapp")
 except Exception as _exc:  # pragma: no cover - keep the bot up even if this fails
     logger.warning(f"Could not register /whatsapp route: {_exc}")
+
+
+class _WebAwareTwilioSerializer(TwilioFrameSerializer):
+    """Browser calls use the same audio protocol but have no Twilio call to hang up."""
+
+    def __init__(self, stream_sid, call_sid=None, account_sid=None, auth_token=None, **kwargs):
+        if (call_sid or "").startswith("web-"):
+            kwargs["params"] = TwilioFrameSerializer.InputParams(auto_hang_up=False)
+        super().__init__(stream_sid, call_sid, account_sid, auth_token, **kwargs)
+
+
+# create_transport looks this class up by name when each call connects.
+twilio_serializer.TwilioFrameSerializer = _WebAwareTwilioSerializer
 
 
 async def bot(runner_args: RunnerArguments):

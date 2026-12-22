@@ -1,0 +1,69 @@
+# NidahAI data layer: Postgres + REST API + staff login, private to this server.
+name: nidahai
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: nidahai
+      DB_API_PASSWORD: ${DB_API_PASSWORD}
+      DB_AUTH_PASSWORD: ${DB_AUTH_PASSWORD}
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+      - ./db-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d nidahai -h 127.0.0.1"]
+      interval: 5s
+      retries: 20
+  auth:
+    image: supabase/gotrue:v2.200.0
+    restart: unless-stopped
+    depends_on: { db: { condition: service_healthy } }
+    environment:
+      GOTRUE_API_HOST: 0.0.0.0
+      GOTRUE_API_PORT: "9999"
+      API_EXTERNAL_URL: ${API_EXTERNAL_URL}
+      GOTRUE_SITE_URL: ${SITE_URL}
+      GOTRUE_DB_DRIVER: postgres
+      GOTRUE_DB_DATABASE_URL: postgres://supabase_auth_admin:${DB_AUTH_PASSWORD}@db:5432/nidahai?search_path=auth
+      GOTRUE_JWT_SECRET: ${JWT_SECRET}
+      GOTRUE_JWT_EXP: "3600"
+      GOTRUE_JWT_AUD: authenticated
+      GOTRUE_JWT_DEFAULT_GROUP_NAME: authenticated
+      GOTRUE_JWT_ADMIN_ROLES: service_role
+      GOTRUE_DISABLE_SIGNUP: "true"
+      GOTRUE_EXTERNAL_EMAIL_ENABLED: "true"
+    ports: ["127.0.0.1:9999:9999"]
+  rest:
+    image: postgrest/postgrest:v16.8
+    restart: unless-stopped
+    depends_on: { db: { condition: service_healthy } }
+    environment:
+      PGRST_DB_URI: postgres://authenticator:${DB_API_PASSWORD}@db:5432/nidahai
+      PGRST_DB_SCHEMAS: public
+      PGRST_DB_ANON_ROLE: anon
+      PGRST_JWT_SECRET: ${JWT_SECRET}
+    ports: ["127.0.0.1:3001:3000"]
+  gateway:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    volumes: ["./Caddyfile.gateway:/etc/caddy/Caddyfile:ro"]
+    ports: ["127.0.0.1:8000:8000"]
+  voice:
+    image: nidahai-voice:latest
+    restart: unless-stopped
+    depends_on: [gateway, rest]
+    env_file: bot.env
+    volumes: ["./src/clinic/bot:/app:ro"]
+    ports: ["127.0.0.1:7860:7860"]
+  web:
+    image: node:22-alpine
+    restart: unless-stopped
+    working_dir: /app
+    command: node server/index.mjs
+    environment: { PORT: "3000", HOST: 0.0.0.0, NODE_ENV: production }
+    volumes: ["./web:/app:ro"]
+    ports: ["127.0.0.1:3000:3000"]
+volumes:
+  dbdata:
