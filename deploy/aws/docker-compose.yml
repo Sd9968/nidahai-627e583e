@@ -55,7 +55,7 @@ services:
     restart: unless-stopped
     depends_on: [gateway, rest]
     env_file: bot.env
-    volumes: ["./src/clinic/bot:/app:ro"]
+    volumes: ["./src/clinic/bot:/app:ro", "./calls:/calls"]
     ports: ["127.0.0.1:7860:7860"]
   web:
     image: node:22-alpine

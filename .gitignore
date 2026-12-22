@@ -48,3 +48,5 @@ __pycache__/
 deploy/aws/.env
 bot.env
 web.env
+calls/
+call-records/

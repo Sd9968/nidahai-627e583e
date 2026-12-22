@@ -97,8 +97,10 @@ class VoicePlayer extends AudioWorkletProcessor {
   }
   add(pcm) {
     // More speech right after running dry means the network stalled mid-sentence.
-    if (this.emptyAt >= 0 && currentTime - this.emptyAt < 0.3)
+    if (this.emptyAt >= 0 && currentTime - this.emptyAt < 0.6) {
       this.reserve = Math.min(0.5, this.reserve + 0.1);
+      this.port.postMessage("stall");
+    }
     this.emptyAt = -1;
     const input = new Float32Array(pcm.length);
     for (let i = 0; i < pcm.length; i++) input[i] = pcm[i] / 32768;

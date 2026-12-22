@@ -22,3 +22,10 @@ Never commit `.env`, `bot.env`, or `web.env`.
 The opening line is a recorded clip in `clinic/bot/greetings/`, so callers hear it at once.
 After changing `WELCOME` or `GEMINI_VOICE`, run `python greeting_audio.py` in `clinic/bot` to
 record it again. Without a matching clip the bot still greets, about two seconds later.
+
+## Call records
+
+Every call is saved in `calls/` on the server: open `calls/index.html` for the list, then a
+call for its transcript, lookups, problems, estimated voice cost, and audio. The folder is
+private (never served on the web) and calls older than 30 days are removed
+(`CALL_RECORD_DAYS` in `bot.env`). Run `mkdir -p calls && chmod 700 calls` before the first start.

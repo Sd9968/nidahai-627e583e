@@ -144,18 +144,19 @@ async def send_booking_confirmation(
     doctor_name: str | None,
     booking_ref: str | None = None,
     patient_ref: str | None = None,
-) -> None:
+) -> bool | None:
+    """True when sent, False when it failed, None when confirmations are off."""
     sms = sms_enabled()
     if not sms and not whatsapp_enabled():
         logger.info("Booking confirmations disabled/unconfigured; skipping send")
         return
     phone = _norm_phone(phone)
     if not phone:
-        return
+        return False
     client = _twilio_client()
     if not client:
         logger.warning("WhatsApp: Twilio credentials missing; cannot send")
-        return
+        return False
     wa_from = os.getenv("TWILIO_WHATSAPP_FROM")
     ids = ""
     if booking_ref:
@@ -181,8 +182,10 @@ async def send_booking_confirmation(
     try:
         msg = await asyncio.to_thread(client.messages.create, from_=wa_from, to=to, body=body)
         logger.info(f"{kind} confirmation sent to ...{phone[-4:]} sid={msg.sid}")
+        return True
     except Exception as e:
         logger.warning(f"{kind} send failed: {e}")
+        return False
 
 
 WHATSAPP_SYSTEM = (

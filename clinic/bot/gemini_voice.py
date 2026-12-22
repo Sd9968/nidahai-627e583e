@@ -22,7 +22,42 @@ def gemini_enabled() -> bool:
     return True
 
 
+# US dollars per million tokens for gemini-live-1: (input, cached input, output).
+PRICES = {"TEXT": (0.75, 0.0375, 4.50), "AUDIO": (3.00, 0.15, 12.00)}
+
+
+def _by_kind(details) -> dict[str, int]:
+    """Tokens per modality ("AUDIO", "TEXT")."""
+    counts: dict[str, int] = {}
+    for part in details or []:
+        kind = getattr(part.modality, "value", str(part.modality))
+        counts[kind] = counts.get(kind, 0) + (part.token_count or 0)
+    return counts
+
+
+def usage_cost(usage) -> tuple[float, dict]:
+    """Estimated dollars for one usage report, and the counts behind it."""
+    sent, cached, made = (
+        _by_kind(usage.prompt_tokens_details),
+        _by_kind(usage.cache_tokens_details),
+        _by_kind(usage.response_tokens_details),
+    )
+    made["TEXT"] = made.get("TEXT", 0) + (usage.thoughts_token_count or 0)
+    cost = 0.0
+    for kind, (full, cheap, out) in PRICES.items():
+        hit = min(cached.get(kind, 0), sent.get(kind, 0))
+        cost += (sent.get(kind, 0) - hit) * full + hit * cheap + made.get(kind, 0) * out
+    return cost / 1e6, {"sent": sent, "cached": cached, "made": made}
+
+
 class ClinicGeminiLive(GeminiLiveLLMService):
+    record = None  # the call's CallRecord, when one is kept
+
+    async def _handle_msg_usage_metadata(self, message):
+        if self.record and message.usage_metadata:
+            self.record.spent(*usage_cost(message.usage_metadata))
+        await super()._handle_msg_usage_metadata(message)
+
     # Tells the end_call tool that the model has already said goodbye itself.
     speaks_directly = True
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import os
 import re
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -17,7 +18,8 @@ from pipecat.frames.frames import EndTaskFrame, FunctionCallResultProperties, TT
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import FunctionCallParams
 
-from phone import parse_phone, sms_enabled, spoken_groups, whatsapp_enabled
+from language import NAMES
+from phone import is_unfinished, parse_phone, read_back_line, sms_enabled, whatsapp_enabled
 
 _supabase = None
 
@@ -92,11 +94,31 @@ def resolve_patient_id(sb, clinic_id: str, value: str | None, phone: str | None)
     return found[0]["id"]
 
 
-def never_silent(handler):
-    """A failed tool must still answer the model, or the caller hears dead air."""
+def never_silent(handler, call=None):
+    """A failed tool must still answer the model, or the caller hears dead air.
+
+    With `call`, the lookup is also recorded, and the answer names the language to
+    reply in: tool data full of names and codes otherwise pulls the model into another.
+    """
 
     @functools.wraps(handler)
     async def wrapped(params: FunctionCallParams):
+        if call:
+            began, answer = time.monotonic(), params.result_callback
+
+            async def recorded(result, **kwargs):
+                if call.language and isinstance(result, dict):
+                    result = {**result, "reply_in": NAMES[call.language]}
+                call.record.add(
+                    "tool",
+                    name=handler.__name__,
+                    asked=dict(params.arguments or {}),
+                    answer=result,
+                    ms=round((time.monotonic() - began) * 1000),
+                )
+                await answer(result, **kwargs)
+
+            params.result_callback = recorded
         try:
             await handler(params)
         except Exception as exc:
@@ -263,6 +285,7 @@ def register_tools(
     clinic_id: str = "",
     caller_number: str | None = None,
     call_sid: str | None = None,
+    call=None,
 ) -> ToolsSchema:
     """Build ToolsSchema and register handlers on the LLM.
 
@@ -288,14 +311,16 @@ def register_tools(
     # Numbers the model has been told to say aloud. A wrong digit would send the
     # confirmation text to a stranger, so booking needs the number to be in here.
     read_back_phones: set[str] = set()
+    final_checks: dict[tuple[str | None, str | None], float] = {}  # when each was asked
 
     def ask_read_back(number: str | None) -> dict[str, str]:
         if not number or number in read_back_phones:
             return {}
         read_back_phones.add(number)
         return {
-            "do_this_next": f"In your final check, say this number aloud exactly as {spoken_groups(number)}, "
-            "together with the doctor, day, time and name, then wait for one yes. Do not book before that."
+            "do_this_next": "Say exactly this and nothing else, slowly: "
+            f"\"{read_back_line(number, call.language if call else None)}\" If the caller answers with digits, that is a "
+            "correction: search again with the corrected number. Do not book before they agree."
         }
 
     async def search_patient(params: FunctionCallParams):
@@ -325,6 +350,16 @@ def register_tools(
         res = q.order("created_at", desc=True).limit(1).execute()
         if res.data:
             await params.result_callback({"found": True, "patient": res.data[0], **read_back})
+        elif phone and not patient_ref and is_unfinished(phone):
+            await params.result_callback(
+                {
+                    "found": False,
+                    "error": "number_unfinished",
+                    "message": "The caller is still saying the number. Say only a tiny \"mm-hm\" and wait. "
+                    "Do not apologise. Join the next digits to these and search again.",
+                    "digits_so_far": phone,
+                }
+            )
         elif phone and not patient_ref and not parse_phone(phone):
             await params.result_callback(
                 {
@@ -455,9 +490,6 @@ def register_tools(
 
     async def book_appointment(params: FunctionCallParams):
         args = params.arguments or {}
-        if not args.get("confirmed_by_patient"):
-            await params.result_callback({"ok": False, "error": "patient_confirmation_required"})
-            return
         spoken_phone = parse_phone(args.get("patient_phone"))
         if (
             not caller_number
@@ -503,6 +535,24 @@ def register_tools(
                 )
                 return
 
+        # The caller must hear the doctor and time and agree before anything is booked.
+        # Asking takes seconds, so an instant second call has not been answered yet.
+        final = (doctor_id, scheduled_at)
+        asked_at = final_checks.setdefault(final, time.monotonic())
+        waited = time.monotonic() - asked_at
+        if waited < 3 or not args.get("confirmed_by_patient"):
+            await params.result_callback(
+                {
+                    "ok": False,
+                    "error": "ask_before_booking",
+                    "scheduled_at": scheduled_at,
+                    "do_this_next": "Nothing is booked yet. In one short sentence, in the caller's "
+                    "language, say the doctor, the day, this exact time, and the patient's name, and ask "
+                    "if you should book it. Stop and wait. After a clear yes, call this again.",
+                }
+            )
+            return
+
         # Prefer the number they called from; fall back to what they told us.
         # Always normalize: an unnormalized number is unusable for WhatsApp and
         # never matches a later lookup.
@@ -544,16 +594,6 @@ def register_tools(
             pr = sb.table("patients").select("ref_code").eq("id", patient_id).limit(1).execute()
             if pr.data:
                 patient_ref = pr.data[0].get("ref_code")
-        await params.result_callback(
-            {
-                "ok": True,
-                "status": "confirmed",
-                "booking_id": booking_ref,
-                "patient_id": patient_ref,
-                "appointment": appointment,
-            }
-        )
-
         # Fire a WhatsApp confirmation to the patient (non-blocking; never delays
         # the voice turn). The patient can reply YES or send a corrected name.
         async def _notify():
@@ -595,17 +635,32 @@ def register_tools(
                     .eq("id", patient_id)
                     .execute()
                 )
-            await send_booking_confirmation(
+            return await send_booking_confirmation(
                 recipient, patient_name or "there", scheduled_at, doctor_name,
                 booking_ref, patient_ref,
             )
 
-        try:
-            import asyncio
+        # Usually done in under half a second, so the bot can say truthfully whether a
+        # text is coming. A slow send carries on by itself and counts as sent.
+        import asyncio
 
-            asyncio.create_task(_notify())
-        except Exception as e:
-            logger.warning(f"WhatsApp confirmation scheduling failed: {e}")
+        sending = asyncio.create_task(_notify())
+        await asyncio.wait({sending}, timeout=2.5)
+        failed = sending.done() and (sending.exception() is not None or sending.result() is False)
+        if failed and call:
+            call.record.add("problem", text="The confirmation text could not be sent")
+        await params.result_callback(
+            {
+                "ok": True,
+                "status": "confirmed",
+                "booking_id": booking_ref,
+                "patient_id": patient_ref,
+                "appointment": appointment,
+                "text_message": "could not be sent; read out the booking_id instead"
+                if failed
+                else "on its way",
+            }
+        )
 
     async def cancel_appointment(params: FunctionCallParams):
         args = params.arguments or {}
@@ -953,6 +1008,6 @@ def register_tools(
     ]
 
     for schema in schemas:
-        schema._handler = never_silent(schema.handler)
+        schema._handler = never_silent(schema.handler, call)
     tools = ToolsSchema(standard_tools=schemas)
     return tools

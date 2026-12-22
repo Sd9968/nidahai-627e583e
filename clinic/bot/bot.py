@@ -33,6 +33,7 @@ from pipecat.frames.frames import (
     AudioRawFrame,
     InputAudioRawFrame,
     LLMRunFrame,
+    InterruptionFrame,
     OutputAudioRawFrame,
     TTSSpeakFrame,
 )
@@ -175,10 +176,20 @@ async def run_gemini_bot(transport, runner_args, chosen_lang, from_number, call_
             f"greet or repeat the recording notice:\n{WELCOME[lang]}"
         )
     llm = build_gemini(instruction, chosen_lang, greet_live=not clip)
-    tools = register_tools(llm, clinic_id=CLINIC_ID, caller_number=from_number, call_sid=call_sid)
     call_session = CallSession(
         clinic_id=CLINIC_ID, twilio_call_sid=call_sid, from_number=from_number
     )
+    tools = register_tools(
+        llm,
+        clinic_id=CLINIC_ID,
+        caller_number=from_number,
+        call_sid=call_sid,
+        call=call_session,
+    )
+    llm.record = call_session.record
+    output = transport.output()
+    if isinstance(output, _SendAheadOutput):
+        output.record = output.serializer.record = call_session.record
     opening = (
         "[Call connected. The caller has not spoken yet. Open the call yourself by saying exactly "
         "the following, word for word, including the notice that the call may be recorded, then "
@@ -230,6 +241,7 @@ async def run_gemini_bot(transport, runner_args, chosen_lang, from_number, call_
         await PipelineRunner(handle_sigint=getattr(runner_args, "handle_sigint", True)).run(task)
     finally:
         await call_session.finish()  # also when the bot hangs up first
+        await call_session.save_record()
 
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
@@ -386,6 +398,7 @@ class _WebAwareTwilioSerializer(TwilioFrameSerializer):
         super().__init__(stream_sid, call_sid, account_sid, auth_token, **kwargs)
         # The website sends and plays 16-bit PCM instead of 8 kHz phone audio.
         self._hd = (call_sid or "").startswith(HD_PREFIX)
+        self.record = None
 
     async def serialize(self, frame):
         if not (self._hd and isinstance(frame, AudioRawFrame)):
@@ -400,6 +413,10 @@ class _WebAwareTwilioSerializer(TwilioFrameSerializer):
 
     async def deserialize(self, data):
         message = json.loads(data) if self._hd else {}
+        if message.get("event") == "stall":  # the browser ran out of speech to play
+            if self.record:
+                self.record.add("problem", text="The voice paused: the internet was too slow")
+            return None
         if message.get("event") != "media":
             return await super().deserialize(data)
         pcm = await self._input_resampler.resample(
@@ -420,6 +437,27 @@ SEND_AHEAD_SECS = 1.0
 
 class _SendAheadOutput(fastapi_ws.FastAPIWebsocketOutputTransport):
     """`_next_send_time` holds when the audio sent so far will finish playing."""
+
+    record = None  # the call's CallRecord, when one is kept
+
+    @property
+    def serializer(self):
+        return self._params.serializer
+
+    async def write_audio_frame(self, frame):
+        if self.record:
+            plays_at = max(self._next_send_time, time.monotonic())
+            self.record.bot_audio(frame.audio, self.sample_rate, plays_at)
+        return await super().write_audio_frame(frame)
+
+    async def process_frame(self, frame, direction):
+        if (
+            self.record
+            and isinstance(frame, InterruptionFrame)
+            and self._next_send_time > time.monotonic()
+        ):
+            self.record.bot_cut_off()
+        await super().process_frame(frame, direction)
 
     async def _write_audio_sleep(self):
         now = time.monotonic()

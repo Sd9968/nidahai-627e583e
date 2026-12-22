@@ -30,6 +30,31 @@ def parse_phone(raw: str | None) -> str | None:
     return None
 
 
+def is_unfinished(raw: str | None) -> bool:
+    """Fewer digits than the shortest number of that country: more are still coming."""
+    text = re.sub(r"[^\d+]", "", str(raw or ""))
+    if not text or parse_phone(text):
+        return False
+    try:
+        number = phonenumbers.parse(text, os.getenv("CLINIC_COUNTRY", "SA"))
+    except phonenumbers.NumberParseException:
+        return len(text.lstrip("+")) < 7
+    reason = phonenumbers.is_possible_number_with_reason(number)
+    return reason == phonenumbers.ValidationResult.TOO_SHORT
+
+
+_DIGITS = "zero one two three four five six seven eight nine".split()
+
+
+def read_back_line(e164: str, language: str | None) -> str:
+    """The sentence that checks a number, in the caller's language."""
+    groups = spoken_groups(e164)
+    if language == "ar":
+        return f"الرقم {groups.replace('plus', 'زائد')}، صحيح؟"
+    words = re.sub(r"\d", lambda d: _DIGITS[int(d.group())], groups)
+    return f"आपका number है {words}, सही है ना?" if language == "hi" else f"That's {words}, right?"
+
+
 def spoken_groups(e164: str) -> str:
     """The way people say it: country code first, then the usual groups (+91, 98765, 43210)."""
     number = phonenumbers.parse(e164)
