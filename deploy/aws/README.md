@@ -29,3 +29,10 @@ Every call is saved in `calls/` on the server: open `calls/index.html` for the l
 call for its transcript, lookups, problems, estimated voice cost, and audio. The folder is
 private (never served on the web) and calls older than 30 days are removed
 (`CALL_RECORD_DAYS` in `bot.env`). Run `mkdir -p calls && chmod 700 calls` before the first start.
+
+## Texts through AWS
+
+`SMS_VIA_AWS=true` in `bot.env` sends booking texts with AWS End User Messaging in
+`AWS_REGION`, and falls back to Twilio when AWS refuses one. The bot's AWS user needs
+`sms-voice:SendTextMessage`. Countries in `SMS_AWS_SKIP` (default `SA,AE`, where a sender
+name must be registered first) always use Twilio. `CLINIC_MAP_URL` adds a map link.
