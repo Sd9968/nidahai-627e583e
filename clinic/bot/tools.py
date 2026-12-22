@@ -647,7 +647,7 @@ def register_tools(
 
             if not (sms_enabled() or whatsapp_enabled()):
                 return
-            doctor_name = doctor_name_ar = None
+            doctor_name = None
             did = doctor_id
             if did:
                 dq = await _a.to_thread(
@@ -655,7 +655,6 @@ def register_tools(
                 )
                 if dq.data:
                     doctor_name = dq.data[0].get("name_en") or dq.data[0].get("name_ar")
-                    doctor_name_ar = dq.data[0].get("name_ar")
             patient_name = args.get("patient_name")
             if not patient_name and patient_id:
                 pq = await _a.to_thread(
@@ -679,7 +678,7 @@ def register_tools(
                 )
             return await send_booking_confirmation(
                 recipient, patient_name or "there", scheduled_at, doctor_name,
-                booking_ref, patient_ref, doctor_name_ar,
+                booking_ref, patient_ref,
             )
 
         # Usually done in under half a second, so the bot can say truthfully whether a
