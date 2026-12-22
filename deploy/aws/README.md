@@ -9,11 +9,13 @@ Browser calls go straight to the bot over `/ws`; no phone provider is needed.
    `SERVICE_ROLE_KEY` from `.env`. Run `./set-key.sh GEMINI_API_KEY` to add a key without showing it.
 4. `docker build -t nidahai-voice:latest src/clinic`
 5. Build the website with `NITRO_PRESET=node-server npm run build` and copy `.output/` to `/opt/nidahai/web`.
-6. `docker compose up -d`, then load `clinic/supabase/migrations/*.sql` in order.
+6. `touch web.env && docker compose up -d`, then load `clinic/supabase/migrations/*.sql` in order.
+   Then run `./make-web-env.sh` and `docker compose up -d web`, so "Book a Demo" requests are
+   saved in the `leads` table (source `website_demo`).
 7. Set your domain in `Caddyfile` and install it as `/etc/caddy/Caddyfile`.
 8. Run `backup.sh` nightly from cron.
 
-Never commit `.env` or `bot.env`.
+Never commit `.env`, `bot.env`, or `web.env`.
 
 `test_call.py` is a simulated caller: it speaks real audio to the bot and is useful after any change.
 
