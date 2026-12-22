@@ -16,3 +16,7 @@ Browser calls go straight to the bot over `/ws`; no phone provider is needed.
 Never commit `.env` or `bot.env`.
 
 `test_call.py` is a simulated caller: it speaks real audio to the bot and is useful after any change.
+
+The opening line is a recorded clip in `clinic/bot/greetings/`, so callers hear it at once.
+After changing `WELCOME` or `GEMINI_VOICE`, run `python greeting_audio.py` in `clinic/bot` to
+record it again. Without a matching clip the bot still greets, about two seconds later.

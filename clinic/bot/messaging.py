@@ -111,6 +111,24 @@ def format_when(scheduled_at: str | None) -> str:
         return str(scheduled_at)
 
 
+def sms_body(patient_name, when, doctor_name, booking_ref=None, patient_ref=None) -> str:
+    """Plain characters only: one emoji or curly quote would double the cost of the text."""
+    lines = [
+        CLINIC_NAME_EN,
+        "Appointment confirmed",
+        "",
+        f"Name: {patient_name}",
+        f"When: {when} (Riyadh time)",
+        f"Doctor: {doctor_name or 'Clinic doctor'}",
+    ]
+    if booking_ref:
+        lines.append(f"Booking ID: {booking_ref}")
+    if patient_ref:
+        lines.append(f"Patient ID: {patient_ref}")
+    lines += ["", "Please bring:", "- Valid ID (tourists: passport)", "- Insurance card"]
+    return "\n".join(lines)
+
+
 async def send_booking_confirmation(
     phone: str | None,
     patient_name: str,
@@ -149,12 +167,7 @@ async def send_booking_confirmation(
 
     if sms:
         wa_from = os.getenv("TWILIO_PHONE_NUMBER")
-        body = (
-            f"{CLINIC_NAME_EN}: appointment confirmed for {patient_name}. "
-            f"{format_when(scheduled_at)} (Riyadh time) with {doctor_name or 'the clinic'}."
-            + (f" Booking ID {booking_ref}." if booking_ref else "")
-            + (f" Patient ID {patient_ref}." if patient_ref else "")
-        )
+        body = sms_body(patient_name, format_when(scheduled_at), doctor_name, booking_ref, patient_ref)
     to = phone if sms else f"whatsapp:{phone}"
     kind = "SMS" if sms else "WhatsApp"
     try:

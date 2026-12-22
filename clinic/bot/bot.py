@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
+import time
 from pathlib import Path
 from datetime import datetime, timedelta
 from typing import Any
@@ -24,7 +26,7 @@ from dotenv import load_dotenv
 from loguru import logger
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams
-from pipecat.frames.frames import LLMRunFrame, TTSSpeakFrame
+from pipecat.frames.frames import LLMRunFrame, OutputAudioRawFrame, TTSSpeakFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.task import PipelineParams, PipelineTask
@@ -49,11 +51,12 @@ os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
 from call_logger import CallSession, CallTurnProbe
 from instructions import PRODUCT, WELCOME, build_greeting, build_system_prompt
+from greeting_audio import RATE, load_greeting
 from gemini_voice import build_gemini, gemini_enabled
 from language_gate import CallState, LanguageGate
 from safety import SafetyProcessor
 from stt_router import build_stt
-from tools import doctor_roster, register_tools
+from tools import clinic_facts, register_tools
 from tts_router import build_tts
 
 
@@ -124,19 +127,42 @@ def _vad() -> SileroVADAnalyzer:
     return SileroVADAnalyzer(params=VADParams(start_secs=start, stop_secs=stop))
 
 
-async def _load_roster() -> str:
+_facts: dict[str, Any] = {"text": "", "at": 0.0}
+FACTS_MAX_AGE = 300  # seconds; slots and bookings are always checked live
+
+
+def _refresh_facts() -> str:
     try:
-        return await asyncio.to_thread(doctor_roster, CLINIC_ID)
+        _facts.update(text=clinic_facts(CLINIC_ID), at=time.monotonic())
     except Exception as exc:  # the lookup tools still work without it
-        logger.warning(f"Could not load the doctor list: {exc}")
-        return ""
+        logger.warning(f"Could not load the clinic facts: {exc}")
+    return _facts["text"]
+
+
+async def _load_roster() -> str:
+    """Clinic facts for the prompt. Answers at once and refreshes in the background."""
+    if not _facts["text"]:
+        return await asyncio.to_thread(_refresh_facts)
+    if time.monotonic() - _facts["at"] > FACTS_MAX_AGE:
+        threading.Thread(target=_refresh_facts, daemon=True).start()
+    return _facts["text"]
+
+
+# Load once at startup so the first caller does not wait for it.
+threading.Thread(target=_refresh_facts, daemon=True).start()
 
 
 async def run_gemini_bot(transport, runner_args, chosen_lang, from_number, call_sid):
     """Speech-to-speech call: Gemini replaces the STT, LLM, and TTS stages."""
-    llm = build_gemini(
-        build_system_prompt(multilingual=True) + await _load_roster(), chosen_lang
-    )
+    lang = chosen_lang or "en"
+    clip = load_greeting(lang, WELCOME[lang])
+    instruction = build_system_prompt(multilingual=True) + await _load_roster()
+    if clip:
+        instruction += (
+            "\n\n# Already said\n\nThe caller has just heard you say this opening, so do not "
+            f"greet or repeat the recording notice:\n{WELCOME[lang]}"
+        )
+    llm = build_gemini(instruction, chosen_lang, greet_live=not clip)
     tools = register_tools(llm, clinic_id=CLINIC_ID, caller_number=from_number, call_sid=call_sid)
     call_session = CallSession(
         clinic_id=CLINIC_ID, twilio_call_sid=call_sid, from_number=from_number
@@ -146,7 +172,9 @@ async def run_gemini_bot(transport, runner_args, chosen_lang, from_number, call_
         "the following, word for word, including the notice that the call may be recorded, then "
         f"stop and listen.]\n{WELCOME[chosen_lang or 'en']}"
     )
-    context = LLMContext(messages=[{"role": "user", "content": opening}], tools=tools)
+    context = LLMContext(
+        messages=[] if clip else [{"role": "user", "content": opening}], tools=tools
+    )
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
     task = PipelineTask(
         Pipeline(
@@ -168,6 +196,14 @@ async def run_gemini_bot(transport, runner_args, chosen_lang, from_number, call_
 
     @transport.event_handler("on_client_connected")
     async def on_client_connected(transport, client):
+        if clip:
+            # Plays to the end even if the caller talks: it carries the recording notice.
+            await task.queue_frames(
+                [OutputAudioRawFrame(audio=clip, sample_rate=RATE, num_channels=1), LLMRunFrame()]
+            )
+            await call_session.start()
+            await call_session.log_turn("ai", WELCOME[lang])
+            return
         await call_session.start()
         await task.queue_frames([LLMRunFrame()])
 

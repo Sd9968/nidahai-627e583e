@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 
 from loguru import logger
-from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
+from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService, GeminiVADParams
 from pipecat.transcriptions.language import Language
 
 
@@ -35,16 +35,22 @@ class ClinicGeminiLive(GeminiLiveLLMService):
         return None  # gemini-live-1 rejects this field and closes the call
 
 
-def build_gemini(system_instruction: str, lang: str | None) -> ClinicGeminiLive:
+def build_gemini(
+    system_instruction: str, lang: str | None, greet_live: bool = True
+) -> ClinicGeminiLive:
     model = os.getenv("GEMINI_MODEL", "gemini-live-1")
     voice = os.getenv("GEMINI_VOICE", "Kore")
     logger.info(f"Voice engine: Gemini Live {model} voice={voice}")
     return ClinicGeminiLive(
         api_key=os.environ["GEMINI_API_KEY"],
+        inference_on_context_initialization=greet_live,
         settings=ClinicGeminiLive.Settings(
             model=f"models/{model.removeprefix('models/')}",
             voice=voice,
             language=Language.AR if lang == "ar" else Language.EN_US,
             system_instruction=system_instruction,
+            # Silence that ends the caller's turn. Google's default is about 800 ms;
+            # below 500 ms it starts cutting people off mid-sentence.
+            vad=GeminiVADParams(silence_duration_ms=int(os.getenv("GEMINI_SILENCE_MS", "500"))),
         ),
     )
