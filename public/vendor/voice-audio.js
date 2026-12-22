@@ -76,7 +76,7 @@ class VoicePlayer extends AudioWorkletProcessor {
   constructor() {
     super();
     this.resampler = new Resampler(24000, sampleRate);
-    this.reserve = 0.1; // seconds to collect before speaking; grows if the network stalls
+    this.reserve = 0.25; // seconds to collect before speaking; grows if the network stalls
     this.clear();
     this.emptyAt = -1;
     this.draining = false;
@@ -98,7 +98,7 @@ class VoicePlayer extends AudioWorkletProcessor {
   add(pcm) {
     // More speech right after running dry means the network stalled mid-sentence.
     if (this.emptyAt >= 0 && currentTime - this.emptyAt < 0.3)
-      this.reserve = Math.min(0.4, this.reserve + 0.08);
+      this.reserve = Math.min(0.5, this.reserve + 0.1);
     this.emptyAt = -1;
     const input = new Float32Array(pcm.length);
     for (let i = 0; i < pcm.length; i++) input[i] = pcm[i] / 32768;

@@ -50,6 +50,7 @@ from pipecat.serializers import twilio as twilio_serializer
 from pipecat.serializers.twilio import TwilioFrameSerializer
 from pipecat.services.tts_service import TextAggregationMode
 from pipecat.transports.base_transport import BaseTransport, TransportParams
+from pipecat.transports.websocket import fastapi as fastapi_ws
 from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
 
 # Load this service's configuration before modules read environment settings.
@@ -411,6 +412,27 @@ class _WebAwareTwilioSerializer(TwilioFrameSerializer):
 
 # create_transport looks this class up by name when each call connects.
 twilio_serializer.TwilioFrameSerializer = _WebAwareTwilioSerializer
+
+# How far ahead of playback speech is sent. Sending in exact real time leaves the
+# caller nothing to play when the network stalls, which sounds like a broken voice.
+SEND_AHEAD_SECS = 1.0
+
+
+class _SendAheadOutput(fastapi_ws.FastAPIWebsocketOutputTransport):
+    """`_next_send_time` holds when the audio sent so far will finish playing."""
+
+    async def _write_audio_sleep(self):
+        now = time.monotonic()
+        self._next_send_time = max(self._next_send_time, now) + self._send_interval
+        await asyncio.sleep(max(0, self._next_send_time - now - SEND_AHEAD_SECS))
+
+    async def stop(self, frame):
+        # Let the caller hear the end of the goodbye before the line closes.
+        await asyncio.sleep(max(0, self._next_send_time - time.monotonic()))
+        await super().stop(frame)
+
+
+fastapi_ws.FastAPIWebsocketOutputTransport = _SendAheadOutput
 
 
 async def _call_allowed(runner_args: RunnerArguments) -> bool:

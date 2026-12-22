@@ -81,7 +81,7 @@ export function useVoiceCall(language: string) {
     });
 
     // Created in the tap itself, otherwise iOS Safari keeps playback muted.
-    const audio = new AudioContext();
+    const audio = new AudioContext({ latencyHint: "balanced" });
     audioRef.current = audio;
     const attempt = ++attemptRef.current;
 

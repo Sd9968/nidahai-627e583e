@@ -30,7 +30,7 @@ export async function openVoiceStream(opts: {
 }): Promise<VoiceStream> {
   const { url, language, mic, audio, onLive, onEnd } = opts;
   await audio.resume();
-  await audio.audioWorklet.addModule("/vendor/voice-audio.js");
+  await audio.audioWorklet.addModule("/vendor/voice-audio.js?v=2");
 
   const sid = `web-hd-${crypto.randomUUID()}`;
   const ws = new WebSocket(url);
