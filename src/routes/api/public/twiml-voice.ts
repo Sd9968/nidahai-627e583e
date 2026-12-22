@@ -104,7 +104,6 @@ function connectStreamTwiml(streamUrl: string) {
       <Parameter name="source" value="web" />
     </Stream>
   </Connect>
-  <Pause length="40"/>
 </Response>`;
 }
 

@@ -21,7 +21,16 @@ http://127.0.0.1:5555 {
 		header Origin https://{host}
 	}
 	handle @call {
-		reverse_proxy 127.0.0.1:7860
+		reverse_proxy 127.0.0.1:7860 {
+			header_up X-Call-Route web
+		}
+	}
+	# Twilio has no page origin; the bot checks each of these calls with Twilio.
+	handle /twilio-ws {
+		rewrite * /ws
+		reverse_proxy 127.0.0.1:7860 {
+			header_up X-Call-Route phone
+		}
 	}
 	handle /ws {
 		respond 403

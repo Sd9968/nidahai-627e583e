@@ -17,6 +17,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -44,7 +45,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregatorParams,
 )
 from pipecat.runner.types import RunnerArguments
-from pipecat.runner.utils import create_transport
+from pipecat.runner.utils import create_transport, parse_telephony_websocket
 from pipecat.serializers import twilio as twilio_serializer
 from pipecat.serializers.twilio import TwilioFrameSerializer
 from pipecat.services.tts_service import TextAggregationMode
@@ -62,6 +63,7 @@ from instructions import PRODUCT, WELCOME, build_greeting, build_system_prompt
 from greeting_audio import RATE, load_greeting
 from gemini_voice import build_gemini, gemini_enabled
 from language_gate import CallState, LanguageGate
+from messaging import call_is_live
 from safety import SafetyProcessor
 from stt_router import build_stt
 from tools import clinic_facts, register_tools
@@ -377,7 +379,8 @@ class _WebAwareTwilioSerializer(TwilioFrameSerializer):
     """Browser calls use the same audio protocol but have no Twilio call to hang up."""
 
     def __init__(self, stream_sid, call_sid=None, account_sid=None, auth_token=None, **kwargs):
-        if (call_sid or "").startswith("web-"):
+        # Without the account token Twilio ends the call itself when the stream closes.
+        if (call_sid or "").startswith("web-") or not auth_token:
             kwargs["params"] = TwilioFrameSerializer.InputParams(auto_hang_up=False)
         super().__init__(stream_sid, call_sid, account_sid, auth_token, **kwargs)
         # The website sends and plays 16-bit PCM instead of 8 kHz phone audio.
@@ -410,7 +413,36 @@ class _WebAwareTwilioSerializer(TwilioFrameSerializer):
 twilio_serializer.TwilioFrameSerializer = _WebAwareTwilioSerializer
 
 
+async def _call_allowed(runner_args: RunnerArguments) -> bool:
+    """Calls through Twilio's public path must be live calls in our own account.
+
+    Caddy sets x-call-route itself, so a caller cannot choose it.
+    """
+    websocket = getattr(runner_args, "websocket", None)
+    route = websocket.headers.get("x-call-route") if websocket else None
+    if route is None:  # reached directly on this machine
+        return True
+    try:
+        _, data = await asyncio.wait_for(parse_telephony_websocket(websocket), 10)
+        sid = data.get("call_id") or ""
+        if route == "web":
+            allowed = sid.startswith("web-")
+        else:
+            allowed = bool(re.fullmatch(r"CA[0-9a-f]{32}", sid)) and await asyncio.wait_for(
+                asyncio.to_thread(call_is_live, sid), 8
+            )
+    except Exception as e:
+        logger.warning(f"Could not check a {route} call: {type(e).__name__}")
+        allowed = False
+    if not allowed:
+        logger.warning(f"Refused a {route} call that could not be verified")
+        await websocket.close(code=1008)
+    return allowed
+
+
 async def bot(runner_args: RunnerArguments):
+    if not await _call_allowed(runner_args):
+        return
     vad = _vad()
     transport_params = {
         "twilio": lambda: FastAPIWebsocketParams(

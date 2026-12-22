@@ -1,4 +1,5 @@
 #!/bin/bash
+# CALL_HOST=your.domain ./make-web-env.sh also lets Twilio calls reach the bot.
 # Gives the website a login that can only add demo requests, and writes web.env.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -22,5 +23,7 @@ b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 body = b64(b'{"alg":"HS256","typ":"JWT"}') + "." + b64(json.dumps({"role": "web_form"}).encode())
 token = body + "." + b64(hmac.new(secret.encode(), body.encode(), hashlib.sha256).digest())
 print(f"LEADS_URL=http://rest:3000\nLEADS_TOKEN={token}\nLEADS_CLINIC_ID={os.environ['CLINIC']}")
+if os.environ.get("CALL_HOST"):
+    print(f"PIPECAT_STREAM_URL=wss://{os.environ['CALL_HOST']}/twilio-ws")
 PY
 echo "web.env written"

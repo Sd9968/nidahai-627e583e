@@ -71,6 +71,12 @@ def _twilio_client():
     return Client(key, secret, sid) if key and secret else Client(sid, tok)
 
 
+def call_is_live(call_sid: str) -> bool:
+    """Whether Twilio has this call in our account right now. Blocking."""
+    client = _twilio_client()
+    return bool(client) and client.calls(call_sid).fetch().status in ("ringing", "in-progress")
+
+
 def resolve_caller_number(from_number: str | None, call_sid: str | None) -> str | None:
     """The number the patient is calling from.
 
@@ -89,8 +95,10 @@ def resolve_caller_number(from_number: str | None, call_sid: str | None) -> str 
         call = client.calls(call_sid).fetch()
         # twilio-python exposes the caller ID as `_from` / `from_formatted`.
         num = getattr(call, "from_formatted", None) or getattr(call, "_from", None)
+        if (num or "").startswith("client:"):  # a browser call has no phone number
+            return None
         if num:
-            logger.info(f"Resolved caller number {num} for call {call_sid}")
+            logger.info(f"Resolved caller number for call {call_sid}")
         return num
     except Exception as e:
         logger.warning(f"Could not resolve caller number for {call_sid}: {e}")
